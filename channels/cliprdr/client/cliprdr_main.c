@@ -42,6 +42,8 @@
 const char type_FileGroupDescriptorW[] = "FileGroupDescriptorW";
 const char type_FileContents[] = "FileContents";
 
+#define POCKETRDP_CLIPRDR_MAX_PDU_BYTES ((1024u * 1024u) + 8u)
+
 CliprdrClientContext* cliprdr_get_client_interface(cliprdrPlugin* cliprdr)
 {
 	CliprdrClientContext* pInterface = nullptr;
@@ -980,6 +982,15 @@ static VOID VCAPITYPE cliprdr_virtual_channel_open_event_ex(LPVOID lpUserParam, 
 			if (cliprdr->OpenHandle != openHandle)
 			{
 				WLog_Print(cliprdr->log, WLOG_ERROR, "error no match");
+				return;
+			}
+			/* PocketRDP only exposes text clipboard data and applies the same 1 MiB payload
+			 * ceiling in its Android callback. Reject an oversized fragmented PDU before
+			 * channel_client_post_message allocates a totalLength-sized reassembly buffer. */
+			if (totalLength > POCKETRDP_CLIPRDR_MAX_PDU_BYTES)
+			{
+				WLog_Print(cliprdr->log, WLOG_WARN,
+				           "dropping oversized clipboard PDU (%" PRIu32 " bytes)", totalLength);
 				return;
 			}
 			if ((error = channel_client_post_message(cliprdr->MsgsHandle, pData, dataLength,

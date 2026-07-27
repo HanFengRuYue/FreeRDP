@@ -20,6 +20,7 @@
 #include <freerdp/config.h>
 
 #include <winpr/assert.h>
+#include <winpr/interlocked.h>
 #include <winpr/wlog.h>
 
 #include <freerdp/channels/disp.h>
@@ -35,6 +36,7 @@ BOOL android_disp_init(androidContext* afc, DispClientContext* disp)
 	WINPR_ASSERT(disp);
 
 	afc->disp = disp;
+	(void)InterlockedExchange(&afc->dispReady, 1);
 	disp->custom = afc;
 
 	WLog_DBG(TAG, "disp channel connected");
@@ -44,11 +46,22 @@ BOOL android_disp_init(androidContext* afc, DispClientContext* disp)
 BOOL android_disp_uninit(androidContext* afc, DispClientContext* disp)
 {
 	WINPR_ASSERT(afc);
-	WINPR_UNUSED(disp);
-
-	afc->disp = nullptr;
+	if (afc->disp == disp)
+	{
+		/* Publish "not ready" before dropping the worker-owned pointer. JNI threads only inspect
+		 * this atomic readiness snapshot; they never dereference the channel context. */
+		(void)InterlockedExchange(&afc->dispReady, 0);
+		afc->disp = nullptr;
+	}
 	WLog_DBG(TAG, "disp channel disconnected");
 	return TRUE;
+}
+
+BOOL android_disp_is_ready(androidContext* afc)
+{
+	if (!afc)
+		return FALSE;
+	return InterlockedCompareExchange(&afc->dispReady, 0, 0) != 0;
 }
 
 BOOL android_disp_send_monitor_layout(androidContext* afc, UINT32 width, UINT32 height)

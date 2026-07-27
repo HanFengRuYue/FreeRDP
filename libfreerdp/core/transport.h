@@ -153,6 +153,9 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL HANDLE transport_get_front_bio(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_socket(rdpTransport* transport, SOCKET* socket);
+
+WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_set_blocking_mode(rdpTransport* transport, BOOL blocking);
 
 FREERDP_LOCAL void transport_set_gateway_enabled(rdpTransport* transport, BOOL GatewayEnabled);

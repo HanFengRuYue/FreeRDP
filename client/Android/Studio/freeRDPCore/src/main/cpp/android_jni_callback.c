@@ -24,11 +24,17 @@ static jobject jLibFreeRDPObject;
 
 static const char* jLibFreeRDPPath = JAVA_LIBFREERDP_CLASS;
 
-static void jni_load_class(JNIEnv* env, const char* path, jobject* objptr)
+static BOOL jni_load_class(JNIEnv* env, const char* path, jobject* objptr)
 {
-	jclass class;
-	jmethodID method;
-	jobject object;
+	jclass class = nullptr;
+	jmethodID method = nullptr;
+	jobject object = nullptr;
+	BOOL rc = FALSE;
+
+	if (!env || !path || !objptr)
+		return FALSE;
+	*objptr = nullptr;
+
 	WLog_DBG(TAG, "jni_load_class: %s", path);
 	class = (*env)->FindClass(env, path);
 
@@ -55,54 +61,92 @@ static void jni_load_class(JNIEnv* env, const char* path, jobject* objptr)
 	}
 
 	(*objptr) = (*env)->NewGlobalRef(env, object);
+	rc = *objptr != nullptr;
 finish:
-
-	while (0)
-		;
+	if ((*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "jni_load_class: Java exception while loading %s", path);
+		(*env)->ExceptionClear(env);
+	}
+	if (object)
+		(*env)->DeleteLocalRef(env, object);
+	if (class)
+		(*env)->DeleteLocalRef(env, class);
+	return rc;
 }
 
 jint init_callback_environment(JavaVM* vm, JNIEnv* env)
 {
+	if (!vm || !env)
+		return JNI_ERR;
 	jVM = vm;
-	jni_load_class(env, jLibFreeRDPPath, &jLibFreeRDPObject);
-	return JNI_VERSION_1_6;
+	return jni_load_class(env, jLibFreeRDPPath, &jLibFreeRDPObject) ? JNI_VERSION_1_6 : JNI_ERR;
+}
+
+void uninit_callback_environment(JNIEnv* env)
+{
+	if (env && jLibFreeRDPObject)
+		(*env)->DeleteGlobalRef(env, jLibFreeRDPObject);
+	jLibFreeRDPObject = nullptr;
+	jVM = nullptr;
 }
 
 /* attach current thread to jvm */
 jboolean jni_attach_thread(JNIEnv** env)
 {
-	if ((*jVM)->GetEnv(jVM, (void**)env, JNI_VERSION_1_4) != JNI_OK)
+	if (!env)
+		return JNI_FALSE;
+	*env = nullptr;
+	if (!jVM)
+		return JNI_FALSE;
+
+	const jint getEnvStatus = (*jVM)->GetEnv(jVM, (void**)env, JNI_VERSION_1_6);
+	if (getEnvStatus == JNI_OK)
+		return JNI_FALSE;
+	if (getEnvStatus != JNI_EDETACHED)
 	{
-		WLog_DBG(TAG, "android_java_callback: attaching current thread");
-		(*jVM)->AttachCurrentThread(jVM, env, nullptr);
-
-		if ((*jVM)->GetEnv(jVM, (void**)env, JNI_VERSION_1_4) != JNI_OK)
-		{
-			WLog_ERR(TAG, "android_java_callback: failed to obtain current JNI environment");
-		}
-
-		return JNI_TRUE;
+		WLog_ERR(TAG, "android_java_callback: GetEnv failed with %d", getEnvStatus);
+		return JNI_FALSE;
 	}
 
-	return JNI_FALSE;
+	WLog_DBG(TAG, "android_java_callback: attaching current thread");
+	if ((*jVM)->AttachCurrentThread(jVM, env, nullptr) != JNI_OK || !*env)
+	{
+		WLog_ERR(TAG, "android_java_callback: failed to attach current thread");
+		*env = nullptr;
+		return JNI_FALSE;
+	}
+	return JNI_TRUE;
 }
 
 /* attach current thread to JVM */
 void jni_detach_thread()
 {
-	(*jVM)->DetachCurrentThread(jVM);
+	if (jVM)
+		(*jVM)->DetachCurrentThread(jVM);
+}
+
+static void jni_clear_callback_exception(JNIEnv* env, const char* callback)
+{
+	if (env && (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "Java exception in callback %s; clearing it to keep the native worker valid",
+		         callback ? callback : "<unknown>");
+		(*env)->ExceptionClear(env);
+	}
 }
 
 /* callback with void result */
 static void java_callback_void(jobject obj, const char* callback, const char* signature,
                                va_list args)
 {
-	jclass jObjClass;
-	jmethodID jCallback;
-	jboolean attached;
-	JNIEnv* env;
+	jclass jObjClass = nullptr;
+	jmethodID jCallback = nullptr;
+	JNIEnv* env = nullptr;
 	WLog_DBG(TAG, "java_callback: %s (%s)", callback, signature);
-	attached = jni_attach_thread(&env);
+	const jboolean attached = jni_attach_thread(&env);
+	if (!env || !obj)
+		goto finish;
 	jObjClass = (*env)->GetObjectClass(env, obj);
 
 	if (!jObjClass)
@@ -121,7 +165,9 @@ static void java_callback_void(jobject obj, const char* callback, const char* si
 
 	(*env)->CallStaticVoidMethodV(env, jObjClass, jCallback, args);
 finish:
-
+	jni_clear_callback_exception(env, callback);
+	if (env && jObjClass)
+		(*env)->DeleteLocalRef(env, jObjClass);
 	if (attached == JNI_TRUE)
 		jni_detach_thread();
 }
@@ -130,13 +176,14 @@ finish:
 static jboolean java_callback_bool(jobject obj, const char* callback, const char* signature,
                                    va_list args)
 {
-	jclass jObjClass;
-	jmethodID jCallback;
-	jboolean attached;
+	jclass jObjClass = nullptr;
+	jmethodID jCallback = nullptr;
 	jboolean res = JNI_FALSE;
-	JNIEnv* env;
+	JNIEnv* env = nullptr;
 	WLog_DBG(TAG, "java_callback: %s (%s)", callback, signature);
-	attached = jni_attach_thread(&env);
+	const jboolean attached = jni_attach_thread(&env);
+	if (!env || !obj)
+		goto finish;
 	jObjClass = (*env)->GetObjectClass(env, obj);
 
 	if (!jObjClass)
@@ -155,7 +202,9 @@ static jboolean java_callback_bool(jobject obj, const char* callback, const char
 
 	res = (*env)->CallStaticBooleanMethodV(env, jObjClass, jCallback, args);
 finish:
-
+	jni_clear_callback_exception(env, callback);
+	if (env && jObjClass)
+		(*env)->DeleteLocalRef(env, jObjClass);
 	if (attached == JNI_TRUE)
 		jni_detach_thread();
 
@@ -166,13 +215,14 @@ finish:
 static jint java_callback_int(jobject obj, const char* callback, const char* signature,
                               va_list args)
 {
-	jclass jObjClass;
-	jmethodID jCallback;
-	jboolean attached;
-	jint res = -1;
-	JNIEnv* env;
+	jclass jObjClass = nullptr;
+	jmethodID jCallback = nullptr;
+	jint res = 0;
+	JNIEnv* env = nullptr;
 	WLog_DBG(TAG, "java_callback: %s (%s)", callback, signature);
-	attached = jni_attach_thread(&env);
+	const jboolean attached = jni_attach_thread(&env);
+	if (!env || !obj)
+		goto finish;
 	jObjClass = (*env)->GetObjectClass(env, obj);
 
 	if (!jObjClass)
@@ -191,7 +241,9 @@ static jint java_callback_int(jobject obj, const char* callback, const char* sig
 
 	res = (*env)->CallStaticIntMethodV(env, jObjClass, jCallback, args);
 finish:
-
+	jni_clear_callback_exception(env, callback);
+	if (env && jObjClass)
+		(*env)->DeleteLocalRef(env, jObjClass);
 	if (attached == JNI_TRUE)
 		jni_detach_thread();
 

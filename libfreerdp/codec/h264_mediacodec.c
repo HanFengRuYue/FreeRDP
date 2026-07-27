@@ -64,6 +64,12 @@ static AMediaFormat* mediacodec_format_new(wLog* log, int width, int height)
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FormatYUV420Planar);
+	/* PocketRDP local patch — low-latency decode (操控延迟 fix): ask the hardware decoder to minimise
+	 * pipeline buffering (no multi-frame reorder/throughput buffer) so a decoded frame is emitted as
+	 * soon as it's ready, which is essential for an interactive RDP session. Use the literal key string
+	 * ("low-latency", == MediaFormat.KEY_LOW_LATENCY) rather than the API-30-gated AMEDIAFORMAT_KEY_*
+	 * symbol so it links cleanly across NDK levels; a codec that doesn't understand it just ignores it. */
+	AMediaFormat_setInt32(format, "low-latency", 1);
 
 	media_format = AMediaFormat_toString(format);
 	if (media_format == nullptr)
@@ -287,8 +293,9 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			const ssize_t inputBufferId = AMediaCodec_dequeueInputBuffer(sys->decoder, -1);
 			if (inputBufferId < 0)
 			{
-				WLog_Print(h264->log, WLOG_ERROR, "AMediaCodec_dequeueInputBuffer failed [%d]",
-				           inputBufferId);
+				WLog_Print(h264->log, WLOG_ERROR,
+				           "AMediaCodec_dequeueInputBuffer failed [%" PRId64 "]",
+				           (INT64)inputBufferId);
 				// TODO: sleep?
 				continue;
 			}
@@ -305,8 +312,8 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			if (numberOfBytesToCopy > inputBufferSize)
 			{
 				WLog_Print(h264->log, WLOG_WARN,
-				           "MediaCodec inputBufferSize: got [%d] but wanted [%d]", inputBufferSize,
-				           numberOfBytesToCopy);
+				           "MediaCodec inputBufferSize: got [%" PRIuz "] but wanted [%" PRIu32 "]",
+				           inputBufferSize, numberOfBytesToCopy);
 				numberOfBytesToCopy = inputBufferSize;
 			}
 
@@ -341,7 +348,7 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 				     ((sys->outputWidth + 1) / 2) * ((sys->outputHeight + 1) / 2) * 2))
 				{
 					WLog_Print(h264->log, WLOG_ERROR,
-					           "Error MediaCodec unexpected output buffer size %d",
+					           "Error MediaCodec unexpected output buffer size %" PRIuz,
 					           outputBufferSize);
 					return -1;
 				}
@@ -357,7 +364,7 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 				              iStride[1] * ((sys->outputHeight + 1) / 2);
 
 				h264->YUVWidth = sys->outputWidth;
-				h264->YUVHeigth = sys->outputHeigth;
+				h264->YUVHeight = sys->outputHeight;
 				break;
 			}
 			else if (outputBufferId == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
@@ -384,8 +391,8 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			else
 			{
 				WLog_Print(h264->log, WLOG_ERROR,
-				           "AMediaCodec_dequeueOutputBuffer returned unknown value [%d]",
-				           outputBufferId);
+				           "AMediaCodec_dequeueOutputBuffer returned unknown value [%" PRId64 "]",
+				           (INT64)outputBufferId);
 				return -1;
 			}
 		}

@@ -18,6 +18,7 @@
 #include <freerdp/api.h>
 
 FREERDP_LOCAL jint init_callback_environment(JavaVM* vm, JNIEnv* env);
+FREERDP_LOCAL void uninit_callback_environment(JNIEnv* env);
 FREERDP_LOCAL jboolean jni_attach_thread(JNIEnv** env);
 FREERDP_LOCAL void jni_detach_thread(void);
 FREERDP_LOCAL void freerdp_callback(const char* callback, const char* signature, ...);

@@ -31,9 +31,13 @@
 #include <freerdp/utils/drdynvc.h>
 #include <freerdp/codec/zgfx.h>
 
+#include "../../../libfreerdp/core/rdp.h"
+#include "../../../libfreerdp/core/multitransport.h"
+
 #include "drdynvc_main.h"
 
 #define TAG CHANNELS_TAG("drdynvc.client")
+#define DRDYNVC_MAX_MESSAGE_SIZE (16u * 1024u * 1024u)
 
 static const char* channel_state2str(DVC_CHANNEL_STATE state)
 {
@@ -330,6 +334,15 @@ static IWTSVirtualChannelManager* dvcman_new(drdynvcPlugin* plugin)
 	WINPR_ASSERT(obj);
 	obj->fnObjectFree = channelByIdCleanerFn;
 
+	dvcman->staticTunnelsByName = HashTable_New(TRUE);
+	if (!dvcman->staticTunnelsByName)
+		goto fail;
+	if (!HashTable_SetHashFunction(dvcman->staticTunnelsByName, HashTable_StringHash))
+		goto fail;
+	obj = HashTable_KeyObject(dvcman->staticTunnelsByName);
+	WINPR_ASSERT(obj);
+	obj->fnObjectEquals = HashTable_StringCompare;
+
 	dvcman->pool = StreamPool_New(TRUE, 10);
 	if (!dvcman->pool)
 		goto fail;
@@ -487,6 +500,17 @@ static UINT dvcman_call_on_receive(DVCMAN_CHANNEL* channel, wStream* data)
 	WINPR_ASSERT(data);
 
 	channel->stats.packetsIn++;
+	if (channel->staticTunnel)
+	{
+		drdynvcPlugin* drdynvc = channel->dvcman ? channel->dvcman->drdynvc : nullptr;
+		freerdp* instance = drdynvc && drdynvc->rdpcontext ? drdynvc->rdpcontext->instance : nullptr;
+		const size_t length = Stream_GetRemainingLength(data);
+		return instance &&
+		               freerdp_channels_data(instance, channel->staticChannelId, Stream_Pointer(data),
+		                                     length, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, length)
+		           ? CHANNEL_RC_OK
+		           : ERROR_INTERNAL_ERROR;
+	}
 
 	IWTSVirtualChannelCallback* cb = channel->channel_callback;
 	WINPR_ASSERT(cb);
@@ -534,6 +558,10 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 
 			channel->state = DVC_CHANNEL_CLOSED;
 
+			if (channel->staticTunnel && channel->dvcman->staticTunnelsByName)
+				HashTable_Remove(channel->dvcman->staticTunnelsByName, channel->channel_name);
+
+			if (!channel->staticTunnel)
 			{
 				check_open_close_receive(channel);
 
@@ -543,7 +571,7 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 					error = IFCALLRESULT(CHANNEL_RC_OK, cb->OnClose, cb);
 			}
 
-			if (channel->dvcman && channel->dvcman->drdynvc)
+			if (!channel->staticTunnel && channel->dvcman && channel->dvcman->drdynvc)
 			{
 				if (context)
 				{
@@ -620,6 +648,7 @@ static void dvcman_clear(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pCha
 	WINPR_UNUSED(drdynvc);
 
 	HashTable_Clear(dvcman->channelsById);
+	HashTable_Clear(dvcman->staticTunnelsByName);
 	ArrayList_Clear(dvcman->plugins);
 	ArrayList_Clear(dvcman->plugin_names);
 	HashTable_Clear(dvcman->listeners);
@@ -633,6 +662,7 @@ static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChan
 	WINPR_UNUSED(drdynvc);
 
 	HashTable_Free(dvcman->channelsById);
+	HashTable_Free(dvcman->staticTunnelsByName);
 	ArrayList_Free(dvcman->plugins);
 	ArrayList_Free(dvcman->plugin_names);
 	HashTable_Free(dvcman->listeners);
@@ -789,6 +819,68 @@ static DrdynvcClientChannelStat* drdynvc_get_channel_stats(DrdynvcClientContext*
 	return args.stats;
 }
 
+static DVCMAN_CHANNEL* dvcman_create_static_tunnel_channel(
+    drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId,
+    const char* ChannelName, UINT* res)
+{
+	WINPR_ASSERT(drdynvc);
+	WINPR_ASSERT(pChannelMgr);
+	WINPR_ASSERT(ChannelName);
+	WINPR_ASSERT(res);
+
+	DVCMAN* dvcman = (DVCMAN*)pChannelMgr;
+	rdpSettings* settings = drdynvc->rdpcontext ? drdynvc->rdpcontext->settings : nullptr;
+	freerdp* instance = drdynvc->rdpcontext ? drdynvc->rdpcontext->instance : nullptr;
+	if (!settings || !instance ||
+	    (freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) &
+	     TRANSPORT_TYPE_UDP_PREFERRED) == 0 ||
+	    strnlen(ChannelName, CHANNEL_NAME_LEN + 1) > CHANNEL_NAME_LEN)
+	{
+		*res = ERROR_NOT_FOUND;
+		return nullptr;
+	}
+
+	const UINT16 staticChannelId = freerdp_channels_get_id_by_name(instance, ChannelName);
+	const UINT16 drdynvcChannelId =
+	    freerdp_channels_get_id_by_name(instance, DRDYNVC_SVC_CHANNEL_NAME);
+	if (staticChannelId == 0 || staticChannelId == drdynvcChannelId ||
+	    dvcman_get_channel_by_id(pChannelMgr, ChannelId, FALSE) != nullptr ||
+	    HashTable_GetItemValue(dvcman->staticTunnelsByName, ChannelName) != nullptr)
+	{
+		*res = ERROR_NOT_FOUND;
+		return nullptr;
+	}
+
+	DVCMAN_CHANNEL* channel =
+	    dvcman_channel_new(drdynvc, pChannelMgr, ChannelId, ChannelName);
+	if (!channel)
+	{
+		*res = CHANNEL_RC_NO_MEMORY;
+		return nullptr;
+	}
+	channel->iface.Write = dvcman_write_channel;
+	channel->iface.Close = dvcman_close_channel_iface;
+	channel->staticTunnel = TRUE;
+	channel->staticChannelId = staticChannelId;
+	channel->state = DVC_CHANNEL_RUNNING;
+	if (!HashTable_Insert(dvcman->channelsById, &channel->channel_id, channel))
+	{
+		dvcman_channel_free(channel);
+		*res = ERROR_INTERNAL_ERROR;
+		return nullptr;
+	}
+	if (!HashTable_Insert(dvcman->staticTunnelsByName, channel->channel_name, channel))
+	{
+		HashTable_Remove(dvcman->channelsById, &channel->channel_id);
+		*res = ERROR_INTERNAL_ERROR;
+		return nullptr;
+	}
+
+	WLog_INFO(TAG, "static VC '%s' tunneled through DVC id=%" PRIu32, ChannelName, ChannelId);
+	*res = CHANNEL_RC_OK;
+	return channel;
+}
+
 /**
  * Function description
  *
@@ -812,7 +904,8 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 	listener = (DVCMAN_LISTENER*)HashTable_GetItemValue(dvcman->listeners, ChannelName);
 	if (!listener)
 	{
-		*res = ERROR_NOT_FOUND;
+		channel = dvcman_create_static_tunnel_channel(drdynvc, pChannelMgr, ChannelId,
+		                                               ChannelName, res);
 		goto out;
 	}
 
@@ -917,6 +1010,8 @@ static UINT dvcman_open_channel(drdynvcPlugin* drdynvc, DVCMAN_CHANNEL* channel)
 	WINPR_ASSERT(channel);
 	if (channel->state == DVC_CHANNEL_RUNNING)
 	{
+		if (channel->staticTunnel)
+			return CHANNEL_RC_OK;
 		IWTSVirtualChannelCallback* pCallback = channel->channel_callback;
 
 		if (pCallback->OnOpen)
@@ -948,6 +1043,8 @@ static UINT dvcman_receive_channel_data_first(DVCMAN_CHANNEL* channel, UINT32 le
 {
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(channel->dvcman);
+	if (length == 0 || length > DRDYNVC_MAX_MESSAGE_SIZE)
+		return ERROR_INVALID_DATA;
 	if (channel->dvc_data)
 		Stream_Release(channel->dvc_data);
 
@@ -1082,6 +1179,32 @@ static UINT drdynvc_send(drdynvcPlugin* drdynvc, wStream* s, DVCMAN_CHANNEL_STAT
 	}
 }
 
+static UINT drdynvc_send_data_pdu(drdynvcPlugin* drdynvc, wStream* s,
+                                  DVCMAN_CHANNEL_STATS* stats, UINT32 channelId)
+{
+	if (!drdynvc || !s)
+		return CHANNEL_RC_BAD_CHANNEL_HANDLE;
+	rdpMultitransport* multi =
+	    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+	        ? drdynvc->rdpcontext->rdp->multitransport
+	        : nullptr;
+	BOOL routed = FALSE;
+	const size_t length = Stream_GetPosition(s);
+	if (multi && !multitransport_send_dvc_data(multi, channelId, Stream_Buffer(s), length, &routed))
+	{
+		Stream_Release(s);
+		return ERROR_INTERNAL_ERROR;
+	}
+	if (routed)
+	{
+		if (stats)
+			stats->bytesOut += length;
+		Stream_Release(s);
+		return CHANNEL_RC_OK;
+	}
+	return drdynvc_send(drdynvc, s, stats);
+}
+
 /**
  * Function description
  *
@@ -1137,7 +1260,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, const B
 		}
 		Stream_Write(data_out, data, dataSize);
 		stats->packetsOut++;
-		status = drdynvc_send(drdynvc, data_out, stats);
+		status = drdynvc_send_data_pdu(drdynvc, data_out, stats, ChannelId);
 	}
 	else
 	{
@@ -1166,7 +1289,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, const B
 		if (dataSize > 0)
 			stats->fragmentsOut++;
 
-		status = drdynvc_send(drdynvc, data_out, stats);
+		status = drdynvc_send_data_pdu(drdynvc, data_out, stats, ChannelId);
 
 		while (status == CHANNEL_RC_OK && dataSize > 0)
 		{
@@ -1210,7 +1333,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, const B
 			data += chunkLength;
 			dataSize -= chunkLength;
 
-			status = drdynvc_send(drdynvc, data_out, stats);
+			status = drdynvc_send_data_pdu(drdynvc, data_out, stats, ChannelId);
 		}
 	}
 
@@ -1629,6 +1752,91 @@ static UINT drdynvc_process_close_request(drdynvcPlugin* drdynvc, int Sp, int cb
 	return CHANNEL_RC_OK;
 }
 
+static UINT drdynvc_send_soft_sync_response(drdynvcPlugin* drdynvc, const UINT32* tunnelTypes,
+                                            size_t tunnelCount)
+{
+	DVCMAN* dvcman = drdynvc ? (DVCMAN*)drdynvc->channel_mgr : nullptr;
+	if (!dvcman || tunnelCount > 2)
+		return CHANNEL_RC_BAD_CHANNEL_HANDLE;
+	wStream* response = StreamPool_Take(dvcman->pool, 6 + tunnelCount * sizeof(UINT32));
+	if (!response)
+		return CHANNEL_RC_NO_MEMORY;
+	Stream_Write_UINT8(response, SOFT_SYNC_RESPONSE_PDU << 4);
+	Stream_Zero(response, 1);
+	Stream_Write_UINT32(response, WINPR_ASSERTING_INT_CAST(UINT32, tunnelCount));
+	for (size_t index = 0; index < tunnelCount; index++)
+		Stream_Write_UINT32(response, tunnelTypes[index]);
+	drdynvc->softSyncResponse = response;
+	const UINT status = drdynvc_send(drdynvc, response, nullptr);
+	if (status != CHANNEL_RC_OK)
+		drdynvc->softSyncResponse = nullptr;
+	return status;
+}
+
+static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, UINT8 Sp, UINT8 cbChId,
+                                              wStream* s)
+{
+	WINPR_ASSERT(drdynvc);
+	if (Sp != 0 || cbChId != 0 || !Stream_CheckAndLogRequiredLength(TAG, s, 9))
+		return ERROR_INVALID_DATA;
+	/* MS-RDPEDYC Length starts at the Length field itself; it excludes the
+	 * command header and the one-byte Pad field that precedes it. */
+	const size_t declaredPayloadLength = Stream_GetRemainingLength(s) - 1;
+	Stream_Seek(s, 1);
+	UINT32 declaredLength = 0;
+	UINT16 flags = 0;
+	UINT16 tunnelCount = 0;
+	Stream_Read_UINT32(s, declaredLength);
+	Stream_Read_UINT16(s, flags);
+	Stream_Read_UINT16(s, tunnelCount);
+	if (declaredLength != declaredPayloadLength || (flags & SOFT_SYNC_TCP_FLUSHED) == 0 ||
+	    tunnelCount > 2 || ((flags & SOFT_SYNC_CHANNEL_LIST_PRESENT) == 0 && tunnelCount != 0))
+		return ERROR_INVALID_DATA;
+
+	UINT32 channelIds[2][1024] = { 0 };
+	MultitransportSoftSyncList lists[2] = WINPR_C_ARRAY_INIT;
+	for (UINT16 tunnelIndex = 0; tunnelIndex < tunnelCount; tunnelIndex++)
+	{
+		if (!Stream_CheckAndLogRequiredLength(TAG, s, 6))
+			return ERROR_INVALID_DATA;
+		UINT32 tunnelType = 0;
+		UINT16 channelCount = 0;
+		Stream_Read_UINT32(s, tunnelType);
+		Stream_Read_UINT16(s, channelCount);
+		if ((tunnelType != TUNNELTYPE_UDPFECR && tunnelType != TUNNELTYPE_UDPFECL) ||
+		    channelCount > ARRAYSIZE(channelIds[0]) ||
+		    !Stream_CheckAndLogRequiredLength(TAG, s, (size_t)channelCount * sizeof(UINT32)))
+			return ERROR_INVALID_DATA;
+		lists[tunnelIndex].tunnelType = tunnelType;
+		lists[tunnelIndex].channelIds = channelIds[tunnelIndex];
+		lists[tunnelIndex].channelCount = channelCount;
+		for (UINT16 idIndex = 0; idIndex < channelCount; idIndex++)
+		{
+			Stream_Read_UINT32(s, channelIds[tunnelIndex][idIndex]);
+			DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(
+			    drdynvc->channel_mgr, channelIds[tunnelIndex][idIndex], FALSE);
+			if (!channel || (channel->staticTunnel && tunnelType != TUNNELTYPE_UDPFECR))
+				return ERROR_INVALID_DATA;
+		}
+	}
+	if (Stream_GetRemainingLength(s) != 0)
+		return ERROR_INVALID_DATA;
+
+	rdpMultitransport* multi =
+	    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+	        ? drdynvc->rdpcontext->rdp->multitransport
+	        : nullptr;
+	UINT32 accepted[2] = { 0 };
+	size_t acceptedCount = 0;
+	if (!multitransport_prepare_soft_sync(multi, lists, tunnelCount, accepted,
+	                                      ARRAYSIZE(accepted), &acceptedCount))
+		return ERROR_INVALID_DATA;
+	const UINT status = drdynvc_send_soft_sync_response(drdynvc, accepted, acceptedCount);
+	if (status != CHANNEL_RC_OK)
+		multitransport_soft_sync_response_complete(multi, FALSE);
+	return status;
+}
+
 /**
  * Function description
  *
@@ -1667,6 +1875,9 @@ static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 Thread
 
 		case CLOSE_REQUEST_PDU:
 			return drdynvc_process_close_request(drdynvc, Sp, cbChId, s);
+
+		case SOFT_SYNC_REQUEST_PDU:
+			return drdynvc_process_soft_sync_request(drdynvc, Sp, cbChId, s);
 
 		case SOFT_SYNC_RESPONSE_PDU:
 			WLog_Print(drdynvc->log, WLOG_ERROR,
@@ -1790,6 +2001,16 @@ static void VCAPITYPE drdynvc_virtual_channel_open_event_ex(LPVOID lpUserParam, 
 		case CHANNEL_EVENT_WRITE_COMPLETE:
 		{
 			wStream* s = (wStream*)pData;
+			if (s == drdynvc->softSyncResponse)
+			{
+				rdpMultitransport* multi =
+				    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+				        ? drdynvc->rdpcontext->rdp->multitransport
+				        : nullptr;
+				drdynvc->softSyncResponse = nullptr;
+				multitransport_soft_sync_response_complete(
+				    multi, event == CHANNEL_EVENT_WRITE_COMPLETE);
+			}
 			Stream_Release(s);
 		}
 		break;
@@ -2223,6 +2444,36 @@ static VOID VCAPITYPE drdynvc_virtual_channel_init_event_ex(LPVOID lpUserParam, 
  * Channel Client Interface
  */
 
+static UINT drdynvc_tunnel_static_channel(DrdynvcClientContext* context, const char* channelName,
+                                          const BYTE* data, UINT32 dataLength, BOOL* routed)
+{
+	if (routed)
+		*routed = FALSE;
+	if (!context || !context->handle || !channelName || !data || dataLength == 0 || !routed)
+		return ERROR_INVALID_PARAMETER;
+
+	drdynvcPlugin* drdynvc = (drdynvcPlugin*)context->handle;
+	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
+	if (!dvcman || !dvcman->staticTunnelsByName)
+		return CHANNEL_RC_OK;
+
+	HashTable_Lock(dvcman->staticTunnelsByName);
+	DVCMAN_CHANNEL* channel =
+	    (DVCMAN_CHANNEL*)HashTable_GetItemValue(dvcman->staticTunnelsByName, channelName);
+	if (channel && channel->state == DVC_CHANNEL_RUNNING)
+		InterlockedIncrement(&channel->refCounter);
+	else
+		channel = nullptr;
+	HashTable_Unlock(dvcman->staticTunnelsByName);
+	if (!channel)
+		return CHANNEL_RC_OK;
+
+	*routed = TRUE;
+	const UINT status = channel->iface.Write(&channel->iface, dataLength, data, nullptr);
+	dvcman_channel_unref(channel);
+	return status;
+}
+
 static int drdynvc_get_version(DrdynvcClientContext* context)
 {
 	WINPR_ASSERT(context);
@@ -2274,6 +2525,7 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_E
 		drdynvc->context = context;
 		context->GetVersion = drdynvc_get_version;
 		context->GetChannelStats = drdynvc_get_channel_stats;
+		context->TunnelStaticChannel = drdynvc_tunnel_static_channel;
 		drdynvc->rdpcontext = pEntryPointsEx->context;
 		if (!freerdp_settings_get_bool(drdynvc->rdpcontext->settings,
 		                               FreeRDP_TransportDumpReplay) &&

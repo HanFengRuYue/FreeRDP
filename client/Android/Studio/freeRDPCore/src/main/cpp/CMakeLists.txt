@@ -47,6 +47,9 @@ detect_ndk_host_platform(NDK_HOST_PLATFORM)
 get_android_api_level(NDK_API_LEVEL)
 
 include(ExternalDeps)
+
+# FreeRDP itself — DEPENDS on everything above.
+# Also defines IMPORTED targets: freerdp3-lib, freerdp-client3-lib, winpr3-lib
 set(${MODULE_PREFIX}_SRCS
     android_cliprdr.c
     android_cliprdr.h

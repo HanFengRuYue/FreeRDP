@@ -20,6 +20,7 @@
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/disp.h>
 #include <freerdp/client/rail.h>
+#include <freerdp/client/rdpei.h>
 
 #include "android_event.h"
 
@@ -31,19 +32,24 @@ typedef struct
 	HANDLE thread;
 
 	BOOL is_connected;
+	BOOL multitransportRequested;
 
 	BOOL clipboardSync;
 	wClipboard* clipboard;
 	UINT32 numServerFormats;
 	UINT32 requestedFormatId;
+	BOOL clipboardRequestPending;
+	BOOL clipboardFormatListPending;
 	HANDLE clipboardRequestEvent;
 	CLIPRDR_FORMAT* serverFormats;
 	CliprdrClientContext* cliprdr;
 	UINT32 clipboardCapabilities;
 
 	DispClientContext* disp;
+	LONG volatile dispReady;
 	RailClientContext* rail;
 	BOOL railExecSent;
+	RdpeiClientContext* rdpei;
 } androidContext;
 
 #endif /* FREERDP_CLIENT_ANDROID_FREERDP_H */

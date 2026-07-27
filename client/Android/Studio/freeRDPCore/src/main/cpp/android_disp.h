@@ -27,6 +27,7 @@
 
 FREERDP_LOCAL BOOL android_disp_init(androidContext* afc, DispClientContext* disp);
 FREERDP_LOCAL BOOL android_disp_uninit(androidContext* afc, DispClientContext* disp);
+FREERDP_LOCAL BOOL android_disp_is_ready(androidContext* afc);
 FREERDP_LOCAL BOOL android_disp_send_monitor_layout(androidContext* afc, UINT32 width,
                                                     UINT32 height);
 

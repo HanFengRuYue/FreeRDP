@@ -1978,6 +1978,14 @@ HANDLE transport_get_front_bio(rdpTransport* transport)
 	return hEvent;
 }
 
+BOOL transport_get_socket(rdpTransport* transport, SOCKET* socket)
+{
+	if (!transport || !transport->frontBio || !socket)
+		return FALSE;
+	*socket = INVALID_SOCKET;
+	return BIO_get_socket(transport->frontBio, socket) == 1 && *socket != INVALID_SOCKET;
+}
+
 BOOL transport_io_callback_set_event(rdpTransport* transport, BOOL set)
 {
 	WINPR_ASSERT(transport);

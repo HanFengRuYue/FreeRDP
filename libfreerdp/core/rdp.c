@@ -2311,6 +2311,9 @@ int rdp_check_fds(rdpRdp* rdp)
 			return -1;
 	}
 
+	if (status >= 0 && rdp->multitransport)
+		status = multitransport_check_fds(rdp->multitransport);
+
 	if (status < 0)
 		WLog_Print(rdp->log, WLOG_DEBUG, "transport_check_fds() - %i", status);
 	else
@@ -2334,6 +2337,24 @@ BOOL freerdp_get_stats(const rdpRdp* rdp, UINT64* inBytes, UINT64* outBytes, UIN
 	if (outPackets)
 		*outPackets = rdp->outPackets;
 
+	return TRUE;
+}
+
+BOOL freerdp_get_transport_snapshot(const rdpRdp* rdp, INT64* values, size_t count)
+{
+	if (!values || count < FREERDP_TRANSPORT_SNAPSHOT_FIELDS)
+		return FALSE;
+	ZeroMemory(values, sizeof(INT64) * count);
+	values[0] = FREERDP_TRANSPORT_SNAPSHOT_VERSION;
+	if (!rdp)
+		return FALSE;
+	if (rdp->multitransport)
+		multitransport_get_snapshot(rdp->multitransport, values);
+	else
+	{
+		values[1] = FREERDP_TRANSPORT_PHASE_TCP;
+		values[7] = freerdp_settings_get_uint32(rdp->settings, FreeRDP_SelectedProtocol);
+	}
 	return TRUE;
 }
 
@@ -3217,6 +3238,14 @@ size_t rdp_get_event_handles(rdpRdp* rdp, HANDLE* handles, uint32_t count)
 
 	if (nCount == 0)
 		return 0;
+
+	const size_t multiCount = rdp->multitransport
+	                              ? multitransport_get_event_handles(
+	                                    rdp->multitransport, &handles[nCount], count - nCount)
+	                              : 0;
+	if (rdp->multitransport && multiCount == 0 && count <= nCount)
+		return 0;
+	nCount += multiCount;
 
 	if (count < nCount + 2UL)
 		return 0;

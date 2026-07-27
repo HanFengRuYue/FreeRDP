@@ -49,6 +49,7 @@ typedef struct
 
 	wHashTable* listeners;
 	wHashTable* channelsById;
+	wHashTable* staticTunnelsByName;
 	wStreamPool* pool;
 } DVCMAN;
 
@@ -102,6 +103,8 @@ typedef struct
 
 	wStream* dvc_data;
 	UINT32 dvc_data_length;
+	BOOL staticTunnel;
+	UINT16 staticChannelId;
 	ZGFX_CONTEXT* decompressor;
 	CRITICAL_SECTION lock;
 	DVCMAN_CHANNEL_STATS stats;
@@ -126,6 +129,7 @@ struct drdynvc_plugin
 	HANDLE thread;
 	BOOL async;
 	wStream* data_in;
+	wStream* softSyncResponse;
 	void* InitHandle;
 	DWORD OpenHandle;
 	wMessageQueue* queue;

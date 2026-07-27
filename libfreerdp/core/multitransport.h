@@ -44,6 +44,29 @@ typedef state_run_t (*MultiTransportResponseCb)(rdpMultitransport* multi, UINT32
 #define RDPUDP_COOKIE_LEN 16
 #define RDPUDP_COOKIE_HASHLEN 32
 
+#define FREERDP_TRANSPORT_SNAPSHOT_VERSION 1
+#define FREERDP_TRANSPORT_SNAPSHOT_FIELDS 36
+#define FREERDP_UDP_MASK_RELIABLE 0x01u
+#define FREERDP_UDP_MASK_LOSSY 0x02u
+#define FREERDP_UDP_MASK_UDP2 0x04u
+
+typedef enum
+{
+	FREERDP_TRANSPORT_PHASE_TCP = 0,
+	FREERDP_TRANSPORT_PHASE_NEGOTIATING = 1,
+	FREERDP_TRANSPORT_PHASE_WAITING_SOFT_SYNC = 2,
+	FREERDP_TRANSPORT_PHASE_ACTIVE = 3,
+	FREERDP_TRANSPORT_PHASE_UDP_FAILED = 4,
+	FREERDP_TRANSPORT_PHASE_RECONNECTING_TCP = 5
+} FreeRDPTransportPhase;
+
+typedef struct
+{
+	UINT32 tunnelType;
+	const UINT32* channelIds;
+	size_t channelCount;
+} MultitransportSoftSyncList;
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s);
 
@@ -56,6 +79,32 @@ FREERDP_LOCAL state_run_t multitransport_recv_response(rdpMultitransport* multi,
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL multitransport_client_send_response(rdpMultitransport* multi, UINT32 reqId,
                                                        HRESULT hr);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL size_t multitransport_get_event_handles(rdpMultitransport* multi, HANDLE* handles,
+                                                      size_t count);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL int multitransport_check_fds(rdpMultitransport* multi);
+
+WINPR_ATTR_NODISCARD
+FREERDP_API BOOL multitransport_prepare_soft_sync(rdpMultitransport* multi,
+                                                 const MultitransportSoftSyncList* lists,
+                                                 size_t count, UINT32* acceptedTunnelTypes,
+                                                 size_t acceptedCapacity,
+                                                 size_t* acceptedCount);
+
+FREERDP_API void multitransport_soft_sync_response_complete(rdpMultitransport* multi,
+                                                            BOOL written);
+
+WINPR_ATTR_NODISCARD
+FREERDP_API BOOL multitransport_send_dvc_data(rdpMultitransport* multi, UINT32 channelId,
+                                              const BYTE* data, size_t length, BOOL* routed);
+
+FREERDP_LOCAL void multitransport_get_snapshot(const rdpMultitransport* multi,
+                                               INT64 values[FREERDP_TRANSPORT_SNAPSHOT_FIELDS]);
+
+FREERDP_LOCAL void multitransport_force_tcp_reconnect(rdpMultitransport* multi);
 
 FREERDP_LOCAL void multitransport_free(rdpMultitransport* multi);
 

@@ -110,6 +110,8 @@ set(${MODULE_PREFIX}_SRCS
     heartbeat.h
     multitransport.c
     multitransport.h
+	rdpudp.c
+	rdpudp.h
     timezone.c
     timezone.h
     childsession.c

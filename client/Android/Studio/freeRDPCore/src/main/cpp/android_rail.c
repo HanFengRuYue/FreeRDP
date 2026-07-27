@@ -22,6 +22,7 @@
 #include "android_rail.h"
 
 #define TAG CLIENT_TAG("android.rail")
+#define ANDROID_RAIL_MAX_WINDOW_IDS 4096u
 
 static BOOL android_rail_monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
                                            const MONITORED_DESKTOP_ORDER* monitoredDesktop)
@@ -57,15 +58,23 @@ static BOOL android_rail_monitored_desktop(rdpContext* context, const WINDOW_ORD
 	const BOOL hasZOrder = (flags & WINDOW_ORDER_FIELD_DESKTOP_ZORDER) && monitoredDesktop &&
 	                       monitoredDesktop->numWindowIds > 0 && monitoredDesktop->windowIds;
 	const BOOL hasActive = (flags & WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND) && monitoredDesktop;
+	const BOOL safeZOrder =
+	    hasZOrder && monitoredDesktop->numWindowIds <= ANDROID_RAIL_MAX_WINDOW_IDS;
+	if (hasZOrder && !safeZOrder)
+	{
+		WLog_WARN(TAG, "ignoring oversized RAIL z-order list: %" PRIu32 " window ids",
+		          monitoredDesktop->numWindowIds);
+	}
 
-	if (hasZOrder || hasActive)
+	if (safeZOrder || hasActive)
 	{
 		JNIEnv* env = nullptr;
 		jboolean attached = jni_attach_thread(&env);
 		if (env)
 		{
 			jlongArray arr = nullptr;
-			if (hasZOrder)
+			BOOL zOrderReady = !safeZOrder;
+			if (safeZOrder)
 			{
 				const jsize n = (jsize)monitoredDesktop->numWindowIds;
 				arr = (*env)->NewLongArray(env, n);
@@ -77,12 +86,18 @@ static BOOL android_rail_monitored_desktop(rdpContext* context, const WINDOW_ORD
 						for (jsize i = 0; i < n; i++)
 							tmp[i] = (jlong)monitoredDesktop->windowIds[i];
 						(*env)->ReleaseLongArrayElements(env, arr, tmp, 0);
+						zOrderReady = TRUE;
 					}
 				}
 			}
+			if ((*env)->ExceptionCheck(env))
+				(*env)->ExceptionClear(env);
 			const jlong activeWindowId = hasActive ? (jlong)monitoredDesktop->activeWindowId : 0;
-			freerdp_callback("OnRailMonitoredDesktop", "(J[JJ)V", (jlong)context->instance, arr,
-			                 activeWindowId);
+			if (zOrderReady)
+			{
+				freerdp_callback("OnRailMonitoredDesktop", "(J[JJ)V", (jlong)context->instance, arr,
+				                 activeWindowId);
+			}
 			if (arr)
 				(*env)->DeleteLocalRef(env, arr);
 		}

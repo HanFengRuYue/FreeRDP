@@ -19,7 +19,9 @@ set(OPUS_HASH "SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f
 set(URIPARSER_VERSION "1.0.2")
 set(URIPARSER_HASH "SHA256=7b2496f9622b4b201186a3d159d278605f1fb7262402a10cc1c0824889798b00")
 
-set(OPENH264_TAG v2.6.0)
+# Immutable commit behind the v2.6.0 tag. OpenH264 is disabled in PocketRDP's
+# current build, but keeping the dormant fallback reproducible avoids a moving-tag fetch.
+set(OPENH264_TAG 652bdb7719f30b52b08e506645a7322ff1b2cc6f)
 
-set(FFMPEG_VERSION "n8.1")
-set(FFMPEG_HASH "SHA256=dd308201bb1239a1b73185f80c6b4121f4efdfa424a009ce544fd00bf736bb2e")
+set(FFMPEG_VERSION "n8.1.2")
+set(FFMPEG_HASH "SHA256=9fd092511605bbebafe095ea6d38d9e40f34d12f7386e1258372df8be0576eb7")

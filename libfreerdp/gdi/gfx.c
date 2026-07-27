@@ -34,6 +34,47 @@
 #include <math.h>
 
 #define TAG FREERDP_TAG("gdi")
+#define GDI_GFX_MAX_DIMENSION 8192u
+#define GDI_GFX_MAX_PIXELS 16777216ull
+#define GDI_GFX_MAX_SURFACE_BYTES (128ull * 1024ull * 1024ull)
+
+static BOOL gdi_gfx_dimensions_safe(UINT32 width, UINT32 height)
+{
+	return width > 0 && height > 0 && width <= GDI_GFX_MAX_DIMENSION &&
+	       height <= GDI_GFX_MAX_DIMENSION && (UINT64)width * height <= GDI_GFX_MAX_PIXELS;
+}
+
+static BOOL gdi_gfx_surface_budget_allows(RdpgfxClientContext* context, UINT64 requested)
+{
+	WINPR_ASSERT(context);
+	if (requested > GDI_GFX_MAX_SURFACE_BYTES || !context->GetSurfaceIds ||
+	    !context->GetSurfaceData)
+		return FALSE;
+
+	UINT16 count = 0;
+	UINT16* surfaceIds = nullptr;
+	if (context->GetSurfaceIds(context, &surfaceIds, &count) != CHANNEL_RC_OK)
+		return FALSE;
+
+	UINT64 total = requested;
+	for (UINT16 index = 0; index < count; index++)
+	{
+		const gdiGfxSurface* surface =
+		    (const gdiGfxSurface*)context->GetSurfaceData(context, surfaceIds[index]);
+		if (!surface)
+			continue;
+		const UINT64 bytes = (UINT64)surface->scanline * surface->height;
+		if (bytes > GDI_GFX_MAX_SURFACE_BYTES || total > GDI_GFX_MAX_SURFACE_BYTES - bytes)
+		{
+			free(surfaceIds);
+			return FALSE;
+		}
+		total += bytes;
+	}
+
+	free(surfaceIds);
+	return TRUE;
+}
 
 static BOOL is_rect_valid(const RECTANGLE_16* rect, size_t width, size_t height)
 {
@@ -115,6 +156,12 @@ static UINT gdi_ResetGraphics(RdpgfxClientContext* context,
 	const UINT32 DesktopHeight = resetGraphics->height;
 
 	WLog_DBG(TAG, "new size: %" PRIu32 "x%" PRIu32, DesktopWidth, DesktopHeight);
+	if (!gdi_gfx_dimensions_safe(DesktopWidth, DesktopHeight))
+	{
+		WLog_ERR(TAG, "rejecting unsafe graphics reset size %" PRIu32 "x%" PRIu32, DesktopWidth,
+		         DesktopHeight);
+		goto fail;
+	}
 
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, DesktopWidth))
 		goto fail;
@@ -1259,10 +1306,23 @@ static UINT gdi_CreateSurface(RdpgfxClientContext* context,
 	rdpGdi* gdi = nullptr;
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(createSurface);
+	if (!gdi_gfx_dimensions_safe(createSurface->width, createSurface->height))
+	{
+		WLog_ERR(TAG, "rejecting unsafe GFX surface size %" PRIu16 "x%" PRIu16,
+		         createSurface->width, createSurface->height);
+		return ERROR_INVALID_DATA;
+	}
 	gdi = (rdpGdi*)context->custom;
 	WINPR_ASSERT(gdi);
 	WINPR_ASSERT(gdi->context);
 	EnterCriticalSection(&context->mux);
+	if (context->GetSurfaceData &&
+	    context->GetSurfaceData(context, createSurface->surfaceId) != nullptr)
+	{
+		WLog_ERR(TAG, "rejecting duplicate GFX surface id %" PRIu16, createSurface->surfaceId);
+		rc = ERROR_INVALID_DATA;
+		goto fail;
+	}
 	surface = (gdiGfxSurface*)calloc(1, sizeof(gdiGfxSurface));
 
 	if (!surface)
@@ -1304,7 +1364,14 @@ static UINT gdi_CreateSurface(RdpgfxClientContext* context,
 	}
 
 	surface->scanline = gfx_align_scanline(surface->width * 4UL, 16);
-	surface->data = (BYTE*)winpr_aligned_malloc(1ull * surface->scanline * surface->height, 16);
+	const UINT64 surfaceBytes = (UINT64)surface->scanline * surface->height;
+	if (!gdi_gfx_surface_budget_allows(context, surfaceBytes))
+	{
+		WLog_ERR(TAG, "rejecting GFX surface: aggregate memory budget exceeded");
+		free(surface);
+		goto fail;
+	}
+	surface->data = (BYTE*)winpr_aligned_malloc(surfaceBytes, 16);
 
 	if (!surface->data)
 	{
@@ -1317,6 +1384,12 @@ static UINT gdi_CreateSurface(RdpgfxClientContext* context,
 
 	WINPR_ASSERT(context->SetSurfaceData);
 	rc = context->SetSurfaceData(context, surface->surfaceId, (void*)surface);
+	if (rc != CHANNEL_RC_OK)
+	{
+		region16_uninit(&surface->invalidRegion);
+		winpr_aligned_free(surface->data);
+		free(surface);
+	}
 fail:
 	LeaveCriticalSection(&context->mux);
 	return rc;

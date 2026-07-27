@@ -22,13 +22,16 @@ ExternalProject_Add(
   SOURCE_DIR ${CMAKE_SOURCE_DIR}/external/openh264
   GIT_REPOSITORY https://github.com/cisco/openh264.git
   GIT_TAG ${OPENH264_TAG}
-  GIT_SHALLOW TRUE
+  # A raw commit ID is intentionally immutable. Use a full fetch because shallow Git clones do
+  # not reliably permit checkout of an arbitrary commit that is not advertised as a branch tip.
+  GIT_SHALLOW FALSE
   LIST_SEPARATOR |
   PATCH_COMMAND git apply --3way ${CMAKE_CURRENT_LIST_DIR}/0001-riscv64-support.patch
                 ${CMAKE_CURRENT_LIST_DIR}/0002-openh264-pkgconfig-patch.patch
   CONFIGURE_COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different <SOURCE_DIR> <BINARY_DIR>
   BUILD_COMMAND
-    ${CMAKE_COMMAND} -E env "PATH=${NDK_ROOT}:$ENV{PATH}" make ENABLEPIC=Yes LDFLAGS=-static-libstdc++ OS=android
+    ${CMAKE_COMMAND} -E env "PATH=${NDK_ROOT}:$ENV{PATH}" make ENABLEPIC=Yes
+    "LDFLAGS=-static-libstdc++ -Wl,-z,max-page-size=16384" OS=android
     NDKROOT=${NDK_ROOT} NDK_TOOLCHAIN_VERSION=clang TARGET=android-${NDK_API_LEVEL} NDKLEVEL=${NDK_API_LEVEL}
     ARCH=${H264_ARCH} -j libraries
   INSTALL_COMMAND
