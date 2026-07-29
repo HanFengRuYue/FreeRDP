@@ -152,6 +152,7 @@ FREERDP_LOCAL DWORD transport_get_event_handles(rdpTransport* transport, HANDLE*
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL HANDLE transport_get_front_bio(rdpTransport* transport);
 
+/* Returns a borrowed socket for immediate use on the transport owner thread. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_socket(rdpTransport* transport, SOCKET* socket);
 

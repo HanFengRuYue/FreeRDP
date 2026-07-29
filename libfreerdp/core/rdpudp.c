@@ -347,10 +347,42 @@ BOOL rdpudp_test_parse_syn_ack(const BYTE* data, size_t length, UINT32 initialSe
 	return rdpudp_parse_syn_ack(data, length, initialSequence, result);
 }
 
-static SOCKET rdpudp_connect_socket(rdpRdp* rdp, int* lastSocketError)
+static BOOL rdpudp_route_supports_udp(const rdpRdp* rdp, TRANSPORT_LAYER* transportLayer,
+                                      UINT32* proxyType)
+{
+	WINPR_ASSERT(rdp);
+	WINPR_ASSERT(rdp->settings);
+	WINPR_ASSERT(rdp->transport);
+	WINPR_ASSERT(transportLayer);
+	WINPR_ASSERT(proxyType);
+
+	*transportLayer = transport_get_layer(rdp->transport);
+	*proxyType = freerdp_settings_get_uint32(rdp->settings, FreeRDP_ProxyType);
+	if (*proxyType != PROXY_TYPE_NONE && *proxyType != PROXY_TYPE_IGNORE)
+		return FALSE;
+
+	return *transportLayer == TRANSPORT_LAYER_TCP || *transportLayer == TRANSPORT_LAYER_TLS;
+}
+
+static SOCKET rdpudp_connect_socket(rdpRdp* rdp, int* lastSocketError, UINT32* failureStage)
 {
 	WINPR_ASSERT(rdp);
 	WINPR_ASSERT(lastSocketError);
+	WINPR_ASSERT(failureStage);
+	*lastSocketError = 0;
+	*failureStage = RDPUDP_CLIENT_FAILURE_SOCKET_CONNECT;
+
+	TRANSPORT_LAYER transportLayer = TRANSPORT_LAYER_CLOSED;
+	UINT32 proxyType = PROXY_TYPE_NONE;
+	if (!rdpudp_route_supports_udp(rdp, &transportLayer, &proxyType))
+	{
+		*lastSocketError = WSAEOPNOTSUPP;
+		*failureStage = RDPUDP_CLIENT_FAILURE_UNSUPPORTED_ROUTE;
+		WLog_WARN(TAG, "RDP-UDP route unsupported transportLayer=%" PRIu32 " proxyType=%" PRIu32,
+		          (UINT32)transportLayer, proxyType);
+		return INVALID_SOCKET;
+	}
+
 	SOCKET tcpSocket = INVALID_SOCKET;
 	if (!transport_get_socket(rdp->transport, &tcpSocket))
 	{
@@ -359,13 +391,29 @@ static SOCKET rdpudp_connect_socket(rdpRdp* rdp, int* lastSocketError)
 	}
 
 	struct sockaddr_storage peer = WINPR_C_ARRAY_INIT;
-	socklen_t peerLength = sizeof(peer);
-	if (getpeername((int)tcpSocket, (struct sockaddr*)&peer, &peerLength) != 0 ||
-	    (peer.ss_family != AF_INET && peer.ss_family != AF_INET6))
+	int peerLength = sizeof(peer);
+	if (_getpeername(tcpSocket, (struct sockaddr*)&peer, &peerLength) != 0)
 	{
 		*lastSocketError = rdpudp_socket_error();
 		return INVALID_SOCKET;
 	}
+
+	int expectedPeerLength = 0;
+	if (peer.ss_family == AF_INET)
+		expectedPeerLength = sizeof(struct sockaddr_in);
+	else if (peer.ss_family == AF_INET6)
+		expectedPeerLength = sizeof(struct sockaddr_in6);
+	else
+	{
+		*lastSocketError = WSAEAFNOSUPPORT;
+		return INVALID_SOCKET;
+	}
+	if (peerLength < expectedPeerLength)
+	{
+		*lastSocketError = WSAEINVAL;
+		return INVALID_SOCKET;
+	}
+	peerLength = expectedPeerLength;
 
 	SOCKET sock = _socket(peer.ss_family, SOCK_DGRAM, IPPROTO_UDP);
 	if (sock == INVALID_SOCKET)
@@ -379,7 +427,13 @@ static SOCKET rdpudp_connect_socket(rdpRdp* rdp, int* lastSocketError)
 		closesocket(sock);
 		return INVALID_SOCKET;
 	}
+	*failureStage = RDPUDP_CLIENT_FAILURE_NONE;
 	return sock;
+}
+
+SOCKET rdpudp_test_connect_socket(rdpRdp* rdp, int* lastSocketError, UINT32* failureStage)
+{
+	return rdpudp_connect_socket(rdp, lastSocketError, failureStage);
 }
 
 static void rdpudp_connection_free(rdpUdpConnection* connection)
@@ -2202,29 +2256,35 @@ static rdpUdpConnection* rdpudp_client_connect(rdpRdp* rdp, UINT32 requestId,
 	if (!hostname || port == 0 || port > UINT16_MAX)
 	{
 		result->failureStage = RDPUDP_CLIENT_FAILURE_INVALID_ENDPOINT;
-		WLog_WARN(TAG, "invalid RDP-UDP endpoint host=%s port=%" PRIu32,
-		          hostname ? hostname : "(null)", port);
+		WLog_WARN(TAG, "invalid RDP-UDP endpoint hostnamePresent=%" PRId32 " portValid=%" PRId32,
+		          hostname != nullptr, port > 0 && port <= UINT16_MAX);
 		return nullptr;
 	}
 
 	wStream* syn = Stream_New(nullptr, RDPUDP_DEFAULT_MTU);
 	if (!syn)
+	{
+		result->failureStage = RDPUDP_CLIENT_FAILURE_RESOURCE;
 		return nullptr;
+	}
 
 	UINT32 initialSequence = 0;
 	if (!rdpudp_write_syn(syn, requestedProtocol, cookie, &initialSequence))
 	{
+		result->failureStage = RDPUDP_CLIENT_FAILURE_RESOURCE;
 		Stream_Free(syn, TRUE);
 		return nullptr;
 	}
 	result->initialSequence = initialSequence;
 
-	SOCKET sock = rdpudp_connect_socket(rdp, &result->lastSocketError);
+	SOCKET sock =
+	    rdpudp_connect_socket(rdp, &result->lastSocketError, &result->failureStage);
 	if (sock == INVALID_SOCKET)
 	{
-		result->failureStage = RDPUDP_CLIENT_FAILURE_SOCKET_CONNECT;
-		WLog_WARN(TAG, "RDP-UDP requestId=%" PRIu32 " connect to %s:%" PRIu32 " failed: %d",
-		          requestId, hostname, port, result->lastSocketError);
+		WLog_WARN(TAG,
+		          "RDP-UDP requestId=%" PRIu32 " socket setup failed stage=%" PRIu32
+		          " error=%d",
+		          requestId, result->failureStage, result->lastSocketError);
 		Stream_Free(syn, TRUE);
 		return nullptr;
 	}
@@ -2279,22 +2339,22 @@ static rdpUdpConnection* rdpudp_client_connect(rdpRdp* rdp, UINT32 requestId,
 	{
 		result->failureStage = RDPUDP_CLIENT_FAILURE_NONE;
 		WLog_INFO(TAG,
-		          "RDP-UDP requestId=%" PRIu32 " SYN/SYN-ACK succeeded host=%s port=%" PRIu32
-		          " mode=%s udpVersion=0x%04" PRIx16 " sent=%" PRIu64 "/%" PRIu64
+		          "RDP-UDP requestId=%" PRIu32 " SYN/SYN-ACK succeeded mode=%s "
+		          "udpVersion=0x%04" PRIx16 " sent=%" PRIu64 "/%" PRIu64
 		          " recv=%" PRIu64 "/%" PRIu64,
-		          requestId, hostname, port, result->lossy ? "UDP-L" : "UDP-R",
-		          result->negotiatedVersion, result->packetsSent, result->bytesSent,
-		          result->packetsReceived, result->bytesReceived);
+		          requestId, result->lossy ? "UDP-L" : "UDP-R", result->negotiatedVersion,
+		          result->packetsSent, result->bytesSent, result->packetsReceived,
+		          result->bytesReceived);
 	}
 	else
 	{
 		WLog_WARN(TAG,
-		          "RDP-UDP requestId=%" PRIu32 " SYN bootstrap failed host=%s port=%" PRIu32
-		          " mode=%s sent=%" PRIu64 "/%" PRIu64 " recv=%" PRIu64 "/%" PRIu64
+		          "RDP-UDP requestId=%" PRIu32 " SYN bootstrap failed mode=%s sent=%" PRIu64
+		          "/%" PRIu64 " recv=%" PRIu64 "/%" PRIu64
 		          " lastError=%d",
-		          requestId, hostname, port, result->lossy ? "UDP-L" : "UDP-R",
-		          result->packetsSent, result->bytesSent, result->packetsReceived,
-		          result->bytesReceived, result->lastSocketError);
+		          requestId, result->lossy ? "UDP-L" : "UDP-R", result->packetsSent,
+		          result->bytesSent, result->packetsReceived, result->bytesReceived,
+		          result->lastSocketError);
 	}
 
 	Stream_Free(syn, TRUE);

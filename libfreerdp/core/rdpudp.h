@@ -13,6 +13,7 @@
 
 #include <winpr/wtypes.h>
 #include <winpr/stream.h>
+#include <winpr/winsock.h>
 
 #include "multitransport.h"
 
@@ -63,7 +64,8 @@ enum
 	RDPUDP_CLIENT_FAILURE_TUNNEL_REQUEST = 12,
 	RDPUDP_CLIENT_FAILURE_TUNNEL_RESPONSE = 13,
 	RDPUDP_CLIENT_FAILURE_TUNNEL_HR = 14,
-	RDPUDP_CLIENT_FAILURE_TRANSPORT_TIMEOUT = 15
+	RDPUDP_CLIENT_FAILURE_TRANSPORT_TIMEOUT = 15,
+	RDPUDP_CLIENT_FAILURE_UNSUPPORTED_ROUTE = 16
 };
 
 typedef struct
@@ -120,6 +122,9 @@ FREERDP_API BOOL rdpudp_test_write_syn(wStream* s, UINT16 requestedProtocol,
 FREERDP_API BOOL rdpudp_test_parse_syn_ack(const BYTE* data, size_t length,
                                            UINT32 initialSequence,
                                            rdpUdpClientBootstrapResult* result);
+WINPR_ATTR_NODISCARD
+FREERDP_API SOCKET rdpudp_test_connect_socket(rdpRdp* rdp, int* lastSocketError,
+                                              UINT32* failureStage);
 FREERDP_API UINT16 rdpudp_test_sequence16_distance(UINT16 from, UINT16 to);
 FREERDP_API UINT32 rdpudp_test_sequence32_distance(UINT32 from, UINT32 to);
 FREERDP_API BOOL rdpudp_test_write_create_request(wStream* s, UINT32 requestId,

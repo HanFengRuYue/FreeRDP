@@ -1529,6 +1529,23 @@ static HANDLE freerdp_tcp_layer_get_event(void* userContext)
 	return tcpLayer->hEvent;
 }
 
+static BOOL freerdp_tcp_layer_get_socket(void* userContext, SOCKET* socket)
+{
+	if (!socket)
+		return FALSE;
+	*socket = INVALID_SOCKET;
+
+	if (!userContext)
+		return FALSE;
+
+	rdpTcpLayer* tcpLayer = (rdpTcpLayer*)userContext;
+	if (tcpLayer->sockfd < 0)
+		return FALSE;
+
+	*socket = (SOCKET)tcpLayer->sockfd;
+	return TRUE;
+}
+
 rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port,
                                              DWORD timeout)
 {
@@ -1555,6 +1572,7 @@ rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* ho
 	layer->Close = freerdp_tcp_layer_close;
 	layer->Wait = freerdp_tcp_layer_wait;
 	layer->GetEvent = freerdp_tcp_layer_get_event;
+	layer->GetSocket = freerdp_tcp_layer_get_socket;
 
 	tcpLayer = (rdpTcpLayer*)layer->userContext;
 	WINPR_ASSERT(tcpLayer);

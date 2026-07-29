@@ -180,10 +180,11 @@ rdpUdpTunnel* rdpudp_tunnel_begin(rdpRdp* rdp, UINT32 requestId, UINT16 requeste
 	tunnel->synPacketLength = Stream_GetPosition(syn);
 	memcpy(tunnel->synPacket, Stream_Buffer(syn), tunnel->synPacketLength);
 	Stream_Free(syn, TRUE);
-	connection->sock = rdpudp_connect_socket(rdp, &tunnel->result.lastSocketError);
+	connection->sock = rdpudp_connect_socket(rdp, &tunnel->result.lastSocketError,
+	                                       &tunnel->result.failureStage);
 	if (connection->sock == INVALID_SOCKET)
 	{
-		rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_SOCKET_CONNECT);
+		rdpudp_async_fail(tunnel, tunnel->result.failureStage);
 		return tunnel;
 	}
 	tunnel->result.socketOpened = TRUE;

@@ -2119,6 +2119,23 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 	int status = -1;
 	switch (cmd)
 	{
+		case BIO_C_GET_SOCKET:
+		{
+			if (!arg2)
+			{
+				status = 0;
+				break;
+			}
+			SOCKET* socket = (SOCKET*)arg2;
+			*socket = INVALID_SOCKET;
+			const BOOL ok = IFCALLRESULT(FALSE, layer->GetSocket, layer->userContext, socket) &&
+			                (*socket != INVALID_SOCKET);
+			if (!ok)
+				*socket = INVALID_SOCKET;
+			status = ok ? 1 : 0;
+			break;
+		}
+
 		case BIO_C_GET_EVENT:
 			*((HANDLE*)arg2) = IFCALLRESULT(nullptr, layer->GetEvent, layer->userContext);
 			status = 1;
