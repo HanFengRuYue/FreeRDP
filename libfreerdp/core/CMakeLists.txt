@@ -110,6 +110,8 @@ set(${MODULE_PREFIX}_SRCS
     heartbeat.h
     multitransport.c
     multitransport.h
+	rdpudp.c
+	rdpudp.h
     timezone.c
     timezone.h
     childsession.c
@@ -161,7 +163,6 @@ if(WITH_RDPEUDP)
   endif()
   include(WarnExperimental)
   warn_experimental("UDP multitransport" "-DWITH_RDPEUDP=OFF")
-  list(APPEND ${MODULE_PREFIX}_SRCS rdpudp.c rdpudp.h rdpemt.c rdpemt.h)
 endif()
 
 freerdp_module_add(${${MODULE_PREFIX}_SRCS})

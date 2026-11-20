@@ -76,6 +76,9 @@ extern "C"
 	 */
 	typedef DrdynvcClientChannelStat* (*pcDrdynvcGetChannelStats)(DrdynvcClientContext* context,
 	                                                              size_t* pCount);
+	typedef UINT (*pcDrdynvcTunnelStaticChannel)(DrdynvcClientContext* context,
+	                                            const char* channelName, const BYTE* data,
+	                                            UINT32 dataLength, BOOL* routed);
 
 	struct s_drdynvc_client_context
 	{
@@ -90,7 +93,8 @@ extern "C"
 		    GetChannelStats; /**< Function returning the dynamic channel statistics.
 		                      * @since version 3.28.0
 		                      */
-		ALIGN64 UINT64 reserved[56];
+		ALIGN64 WINPR_ATTR_NODISCARD pcDrdynvcTunnelStaticChannel TunnelStaticChannel;
+		ALIGN64 UINT64 reserved[55];
 	};
 
 #ifdef __cplusplus

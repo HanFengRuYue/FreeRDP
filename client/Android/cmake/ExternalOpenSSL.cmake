@@ -25,10 +25,14 @@ ExternalProject_Add(
   BINARY_DIR ${CMAKE_BINARY_DIR}/external/openssl
   URL https://github.com/openssl/openssl/releases/download/${OPENSSL_VERSION}/${OPENSSL_VERSION}.tar.gz
   URL_HASH ${OPENSSL_HASH}
+  TIMEOUT 60
+  INACTIVITY_TIMEOUT 30
   LIST_SEPARATOR |
   CONFIGURE_COMMAND
+    ${CMAKE_COMMAND} -E make_directory <BINARY_DIR>/apps/include &&
     ${CMAKE_COMMAND} -E env PATH=${NDK_TOOLCHAIN_BIN}:$ENV{PATH} ANDROID_NDK=${NDK_ROOT} ANDROID_NDK_ROOT=${NDK_ROOT}
-    ANDROID_NDK_HOME=${NDK_ROOT} CC=clang perl <SOURCE_DIR>/Configure ${OSSL_ARCH} shared no-tests no-apps no-docs
+    ANDROID_NDK_HOME=${NDK_ROOT} CC=clang LDFLAGS=-Wl,-z,max-page-size=16384
+    perl <SOURCE_DIR>/Configure ${OSSL_ARCH} shared no-tests no-apps no-docs
     -U__ANDROID_API__ -D__ANDROID_API__=${NDK_API_LEVEL} --prefix=${DEPS_INSTALL_DIR} --libdir=${CMAKE_INSTALL_LIBDIR}
   BUILD_COMMAND ${CMAKE_COMMAND} -E env PATH=${NDK_TOOLCHAIN_BIN}:$ENV{PATH} ANDROID_NDK=${NDK_ROOT}
                 ANDROID_NDK_ROOT=${NDK_ROOT} ANDROID_NDK_HOME=${NDK_ROOT} make -j SHLIB_EXT=.so build_libs

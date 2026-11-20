@@ -2013,6 +2013,14 @@ HANDLE transport_get_front_bio(rdpTransport* transport)
 	return hEvent;
 }
 
+BOOL transport_get_socket(rdpTransport* transport, SOCKET* socket)
+{
+	if (!transport || !transport->frontBio || !socket)
+		return FALSE;
+	*socket = INVALID_SOCKET;
+	return BIO_get_socket(transport->frontBio, socket) == 1 && *socket != INVALID_SOCKET;
+}
+
 BOOL transport_io_callback_set_event(rdpTransport* transport, BOOL set)
 {
 	WINPR_ASSERT(transport);
@@ -2146,6 +2154,23 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 	int status = -1;
 	switch (cmd)
 	{
+		case BIO_C_GET_SOCKET:
+		{
+			if (!arg2)
+			{
+				status = 0;
+				break;
+			}
+			SOCKET* socket = (SOCKET*)arg2;
+			*socket = INVALID_SOCKET;
+			const BOOL ok = IFCALLRESULT(FALSE, layer->GetSocket, layer->userContext, socket) &&
+			                (*socket != INVALID_SOCKET);
+			if (!ok)
+				*socket = INVALID_SOCKET;
+			status = ok ? 1 : 0;
+			break;
+		}
+
 		case BIO_C_GET_EVENT:
 			*((HANDLE*)arg2) = IFCALLRESULT(nullptr, layer->GetEvent, layer->userContext);
 			status = 1;
@@ -2220,7 +2245,6 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 			break;
 #endif
 
-		case BIO_C_GET_SOCKET:
 		case BIO_C_SET_SOCKET:
 			status = -1;
 			break;

@@ -1420,6 +1420,14 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 	}
 #endif
 
+		/* Android uses this decoder only when MediaCodec initialization fails. Slice threading
+		 * avoids the old single-threaded software fallback bottleneck without adding the extra
+		 * frame of latency associated with FF_THREAD_FRAME. */
+#if !defined(WITH_VAAPI) && !defined(WITH_VIDEOTOOLBOX)
+		sys->codecDecoderContext->thread_type = FF_THREAD_SLICE;
+		sys->codecDecoderContext->thread_count = 4;
+#endif
+
 		if (avcodec_open2(sys->codecDecoderContext, sys->codecDecoder, nullptr) < 0)
 		{
 			WLog_Print(h264->log, WLOG_ERROR, "Failed to open libav codec");

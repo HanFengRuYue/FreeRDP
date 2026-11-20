@@ -2381,13 +2381,13 @@ int rdp_check_fds(rdpRdp* rdp)
 			return -1;
 	}
 
+	if (status >= 0 && rdp->multitransport)
+		status = multitransport_check_fds(rdp->multitransport);
+
 	if (status < 0)
 		WLog_Print(rdp->log, WLOG_DEBUG, "transport_check_fds() - %i", status);
 	else
 		status = freerdp_timer_poll(rdp->timer);
-
-	if ((status >= 0) && !multitransport_check(rdp->multitransport))
-		status = -1;
 
 	return status;
 }
@@ -2407,6 +2407,21 @@ BOOL freerdp_get_stats(const rdpRdp* rdp, UINT64* inBytes, UINT64* outBytes, UIN
 	if (outPackets)
 		*outPackets = rdp->outPackets;
 
+	return TRUE;
+}
+
+BOOL freerdp_get_transport_snapshot(const rdpRdp* rdp, INT64* values, size_t count)
+{
+	if (!values || count < FREERDP_TRANSPORT_SNAPSHOT_FIELDS)
+		return FALSE;
+	ZeroMemory(values, sizeof(INT64) * count);
+	values[0] = FREERDP_TRANSPORT_SNAPSHOT_VERSION;
+	if (!rdp)
+		return FALSE;
+	if (rdp->multitransport)
+		multitransport_get_snapshot(rdp->multitransport, values);
+	else
+		values[1] = FREERDP_TRANSPORT_PHASE_TCP;
 	return TRUE;
 }
 
@@ -2906,6 +2921,8 @@ BOOL rdp_reset_runtime_settings(rdpRdp* rdp)
 
 	if (!rdp->settings)
 		return FALSE;
+	if (rdp->multitransport)
+		multitransport_sync_settings(rdp->multitransport, rdp->settings);
 	return rdp_reset_remote_settings(rdp);
 }
 
@@ -3304,15 +3321,20 @@ size_t rdp_get_event_handles(rdpRdp* rdp, HANDLE* handles, uint32_t count)
 {
 	size_t nCount = transport_get_event_handles(rdp->transport, handles, count);
 
-	if (nCount == 0)
+	if (nCount == 0 || nCount > count || count - nCount < 2UL)
 		return 0;
 
-	/* room for the abort, timer and multitransport events */
-	if ((nCount > count) || (count - nCount < 3))
-		return 0;
+	if (rdp->multitransport)
+	{
+		const size_t available = count - nCount - 2UL;
+		const size_t multiCount =
+		    multitransport_get_event_handles(rdp->multitransport, &handles[nCount], available);
+		if (multiCount > available)
+			return 0;
+		nCount += multiCount;
+	}
 
 	handles[nCount++] = utils_get_abort_event(rdp);
 	handles[nCount++] = freerdp_timer_get_event(rdp->timer);
-	handles[nCount++] = multitransport_get_event_handle(rdp->multitransport);
 	return nCount;
 }

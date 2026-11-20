@@ -470,6 +470,8 @@ BOOL rdp_client_connect(rdpRdp* rdp)
 		}
 
 		SelectedProtocol = nego_get_selected_protocol(rdp->nego);
+		if (rdp->multitransport)
+			multitransport_sync_settings(rdp->multitransport, rdp->settings);
 
 		if ((SelectedProtocol & PROTOCOL_SSL) || (SelectedProtocol == PROTOCOL_RDP) ||
 		    (SelectedProtocol == PROTOCOL_RDSTLS))
@@ -532,14 +534,17 @@ BOOL rdp_client_disconnect(rdpRdp* rdp)
 	if (!transport_disconnect(rdp->transport))
 		return FALSE;
 
-	if (!rdp_reset(rdp))
-		return FALSE;
+	/* Stop multitransport and join channel worker threads before rdp_reset() frees rdp->mcs. */
+	multitransport_reset(rdp->multitransport);
 
 	if (context->channels)
 	{
 		if (freerdp_channels_disconnect(context->channels, context->instance) != CHANNEL_RC_OK)
 			return FALSE;
 	}
+
+	if (!rdp_reset(rdp))
+		return FALSE;
 
 	freerdp_client_codecs_free(context->codecs);
 	context->codecs = nullptr;

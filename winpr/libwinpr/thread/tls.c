@@ -42,9 +42,21 @@ DWORD TlsAlloc(void)
 
 	if (pthread_key_create(&key, nullptr) != 0)
 		return TLS_OUT_OF_INDEXES;
-	if (key > UINT32_MAX)
+
+	/*
+	 * pthread_key_t is opaque. Android's bionic encodes a validity flag in bit 31, so a valid
+	 * key is negative when observed as its signed typedef. WINPR_ASSERTING_INT_CAST rejects that
+	 * sign change even though DWORD preserves the complete 32-bit key. Validate the round trip
+	 * instead and keep the opaque bit pattern intact for pthread_get/setspecific.
+	 */
+	const DWORD index = (DWORD)key;
+	if ((index == TLS_OUT_OF_INDEXES) || ((pthread_key_t)index != key))
+	{
+		pthread_key_delete(key);
 		return TLS_OUT_OF_INDEXES;
-	return WINPR_ASSERTING_INT_CAST(DWORD, key);
+	}
+
+	return index;
 }
 
 LPVOID TlsGetValue(DWORD dwTlsIndex)

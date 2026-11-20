@@ -224,55 +224,71 @@ WINPR_ATTR_MALLOC(free, 1)
 static char* winpr_get_android_timezone_identifier(void)
 {
 	char* tzid = nullptr;
-	JNIEnv* jniEnv;
+	JNIEnv* jniEnv = nullptr;
 
 	/* Preferred: Try to get identifier from java TimeZone class */
-	if (jniVm && ((*jniVm)->GetEnv(jniVm, (void**)&jniEnv, JNI_VERSION_1_6) == JNI_OK))
+	if (jniVm)
 	{
-		const char* raw;
-		jclass jObjClass;
-		jobject jObj;
-		jmethodID jDefaultTimezone;
-		jmethodID jTimezoneIdentifier;
-		jstring tzJId;
-		jboolean attached = (*jniVm)->AttachCurrentThread(jniVm, &jniEnv, nullptr);
-		jObjClass = (*jniEnv)->FindClass(jniEnv, "java/util/TimeZone");
+		BOOL attached = FALSE;
+		jint envRes = (*jniVm)->GetEnv(jniVm, (void**)&jniEnv, JNI_VERSION_1_6);
+		if (envRes == JNI_EDETACHED)
+		{
+			if ((*jniVm)->AttachCurrentThread(jniVm, &jniEnv, nullptr) == JNI_OK && jniEnv)
+			{
+				attached = TRUE;
+				envRes = JNI_OK;
+			}
+			else
+				jniEnv = nullptr;
+		}
 
-		if (!jObjClass)
-			goto fail;
+		if (envRes == JNI_OK && jniEnv)
+		{
+			jclass jObjClass = nullptr;
+			jobject jObj = nullptr;
+			jstring tzJId = nullptr;
 
-		jDefaultTimezone =
-		    (*jniEnv)->GetStaticMethodID(jniEnv, jObjClass, "getDefault", "()Ljava/util/TimeZone;");
+			jObjClass = (*jniEnv)->FindClass(jniEnv, "java/util/TimeZone");
+			if (!jObjClass || (*jniEnv)->ExceptionCheck(jniEnv))
+				goto fail;
 
-		if (!jDefaultTimezone)
-			goto fail;
+			jmethodID jDefaultTimezone = (*jniEnv)->GetStaticMethodID(
+			    jniEnv, jObjClass, "getDefault", "()Ljava/util/TimeZone;");
+			if (!jDefaultTimezone || (*jniEnv)->ExceptionCheck(jniEnv))
+				goto fail;
 
-		jObj = (*jniEnv)->CallStaticObjectMethod(jniEnv, jObjClass, jDefaultTimezone);
+			jObj = (*jniEnv)->CallStaticObjectMethod(jniEnv, jObjClass, jDefaultTimezone);
+			if (!jObj || (*jniEnv)->ExceptionCheck(jniEnv))
+				goto fail;
 
-		if (!jObj)
-			goto fail;
+			jmethodID jTimezoneIdentifier =
+			    (*jniEnv)->GetMethodID(jniEnv, jObjClass, "getID", "()Ljava/lang/String;");
+			if (!jTimezoneIdentifier || (*jniEnv)->ExceptionCheck(jniEnv))
+				goto fail;
 
-		jTimezoneIdentifier =
-		    (*jniEnv)->GetMethodID(jniEnv, jObjClass, "getID", "()Ljava/lang/String;");
+			tzJId = (jstring)(*jniEnv)->CallObjectMethod(jniEnv, jObj, jTimezoneIdentifier);
+			if (!tzJId || (*jniEnv)->ExceptionCheck(jniEnv))
+				goto fail;
 
-		if (!jTimezoneIdentifier)
-			goto fail;
+			const char* raw = (*jniEnv)->GetStringUTFChars(jniEnv, tzJId, nullptr);
+			if (raw)
+			{
+				tzid = _strdup(raw);
+				(*jniEnv)->ReleaseStringUTFChars(jniEnv, tzJId, raw);
+			}
 
-		tzJId = (*jniEnv)->CallObjectMethod(jniEnv, jObj, jTimezoneIdentifier);
-
-		if (!tzJId)
-			goto fail;
-
-		raw = (*jniEnv)->GetStringUTFChars(jniEnv, tzJId, 0);
-
-		if (raw)
-			tzid = _strdup(raw);
-
-		(*jniEnv)->ReleaseStringUTFChars(jniEnv, tzJId, raw);
-	fail:
-
-		if (attached)
-			(*jniVm)->DetachCurrentThread(jniVm);
+		fail:
+			if ((*jniEnv)->ExceptionCheck(jniEnv))
+				(*jniEnv)->ExceptionClear(jniEnv);
+			if (tzJId)
+				(*jniEnv)->DeleteLocalRef(jniEnv, tzJId);
+			if (jObj)
+				(*jniEnv)->DeleteLocalRef(jniEnv, jObj);
+			if (jObjClass)
+				(*jniEnv)->DeleteLocalRef(jniEnv, jObjClass);
+			if (attached)
+				(*jniVm)->DetachCurrentThread(jniVm);
+		}
 	}
 
 	/* Fall back to property, might not be available. */

@@ -15,6 +15,7 @@
 #include <locale.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/log.h>
+#include <winpr/string.h>
 
 #include "android_jni_callback.h"
 
@@ -30,6 +31,11 @@ JavaVM* getJavaVM()
 JNIEnv* getJNIEnv()
 {
 	JNIEnv* env = nullptr;
+	if (!g_JavaVm)
+	{
+		WLog_ERR(TAG, "JavaVM is not initialized");
+		return nullptr;
+	}
 	if ((*g_JavaVm)->GetEnv(g_JavaVm, (void**)&env, JNI_VERSION_1_4) != JNI_OK)
 	{
 		WLog_FATAL(TAG, "Failed to obtain JNIEnv");
@@ -40,24 +46,31 @@ JNIEnv* getJNIEnv()
 
 jobject create_string_builder(JNIEnv* env, char* initialStr)
 {
-	jclass cls;
-	jmethodID methodId;
-	jobject obj;
+	jclass cls = nullptr;
+	jmethodID methodId = nullptr;
+	jobject obj = nullptr;
+	jstring jstr = nullptr;
+
+	if (!env)
+		return nullptr;
 
 	// get class
 	cls = (*env)->FindClass(env, "java/lang/StringBuilder");
 	if (!cls)
-		return nullptr;
+		goto fail;
 
 	if (initialStr)
 	{
 		// get method id for constructor
 		methodId = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;)V");
 		if (!methodId)
-			return nullptr;
+			goto fail;
 
-		// create string that holds our initial string
-		jstring jstr = (*env)->NewStringUTF(env, initialStr);
+		// FreeRDP strings are standard UTF-8. NewStringUTF consumes JNI modified UTF-8 and
+		// corrupts supplementary characters, so convert explicitly.
+		jstr = jniNewStringUTF(env, initialStr, -1);
+		if (!jstr)
+			goto fail;
 
 		// construct new StringBuilder
 		obj = (*env)->NewObject(env, cls, methodId, jstr);
@@ -67,125 +80,139 @@ jobject create_string_builder(JNIEnv* env, char* initialStr)
 		// get method id for constructor
 		methodId = (*env)->GetMethodID(env, cls, "<init>", "()V");
 		if (!methodId)
-			return nullptr;
+			goto fail;
 
 		// construct new StringBuilder
 		obj = (*env)->NewObject(env, cls, methodId);
 	}
 
+fail:
+	if (jstr)
+		(*env)->DeleteLocalRef(env, jstr);
+	if (cls)
+		(*env)->DeleteLocalRef(env, cls);
 	return obj;
 }
 
 char* get_string_from_string_builder(JNIEnv* env, jobject strBuilder)
 {
-	jclass cls;
-	jmethodID methodId;
-	jstring strObj;
-	const char* native_str;
-	char* result;
+	jclass cls = nullptr;
+	jmethodID methodId = nullptr;
+	jstring strObj = nullptr;
+	char* result = nullptr;
+
+	if (!env || !strBuilder)
+		return nullptr;
 
 	// get class
 	cls = (*env)->FindClass(env, "java/lang/StringBuilder");
 	if (!cls)
-		return nullptr;
+		goto fail;
 
 	// get method id for constructor
 	methodId = (*env)->GetMethodID(env, cls, "toString", "()Ljava/lang/String;");
 	if (!methodId)
-		return nullptr;
+		goto fail;
 
 	// get jstring representation of our buffer
 	strObj = (*env)->CallObjectMethod(env, strBuilder, methodId);
+	if (!strObj || (*env)->ExceptionCheck(env))
+		goto fail;
 
-	// read string
-	native_str = (*env)->GetStringUTFChars(env, strObj, nullptr);
-	if (!native_str)
+	result = jniStringToUtf8(env, strObj, nullptr);
+
+fail:
+	if (strObj)
+		(*env)->DeleteLocalRef(env, strObj);
+	if (cls)
+		(*env)->DeleteLocalRef(env, cls);
+	return result;
+}
+
+static jchar* jniCopyStringChars(JNIEnv* env, jstring input, jsize* length)
+{
+	if (!env || !input || !length)
 		return nullptr;
-	result = _strdup(native_str);
-	(*env)->ReleaseStringUTFChars(env, strObj, native_str);
 
+	*length = (*env)->GetStringLength(env, input);
+	if (*length < 0)
+		return nullptr;
+
+	const jchar* chars = (*env)->GetStringChars(env, input, nullptr);
+	if (!chars)
+		return nullptr;
+
+	jchar* copy = (jchar*)calloc((size_t)*length + 1ull, sizeof(jchar));
+	if (copy)
+	{
+		for (jsize x = 0; x < *length; x++)
+		{
+			/* Embedded NUL cannot be represented by the NUL-terminated WinPR conversion API.
+			 * Reject instead of silently truncating a credential, command-line argument or
+			 * clipboard payload. */
+			if (chars[x] == 0)
+			{
+				free(copy);
+				copy = nullptr;
+				break;
+			}
+			copy[x] = chars[x];
+		}
+	}
+
+	(*env)->ReleaseStringChars(env, input, chars);
+	return copy;
+}
+
+char* jniStringToUtf8(JNIEnv* env, jstring input, size_t* length)
+{
+	jsize utf16Length = 0;
+	jchar* utf16 = jniCopyStringChars(env, input, &utf16Length);
+	if (!utf16)
+		return nullptr;
+
+	size_t utf8Length = 0;
+	char* result = ConvertWCharToUtf8Alloc((const WCHAR*)utf16, &utf8Length);
+	free(utf16);
+	if (length)
+		*length = result ? utf8Length : 0;
 	return result;
 }
 
 jstring jniNewStringUTF(JNIEnv* env, const char* in, int len)
 {
-	jstring out = nullptr;
-	jchar* unicode = nullptr;
-	jint result_size = 0;
-	unsigned char* utf8 = (unsigned char*)in;
-
-	if (!in)
-	{
+	if (!env || !in)
 		return nullptr;
-	}
+
 	if (len < 0)
-		len = strlen(in);
-
-	unicode = (jchar*)malloc(sizeof(jchar) * (len + 1));
-	if (!unicode)
 	{
+		const size_t inputLength = strlen(in);
+		if (inputLength > INT32_MAX)
+			return nullptr;
+		len = (int)inputLength;
+	}
+	else if (memchr(in, '\0', (size_t)len) != nullptr)
+	{
+		/* The conversion API is NUL-terminated. Reject embedded NUL instead of returning
+		 * a silently truncated Java string. */
 		return nullptr;
 	}
 
-	for (jint i = 0; i < len; i++)
+	char* terminated = (char*)calloc((size_t)len + 1ull, sizeof(char));
+	if (!terminated)
+		return nullptr;
+	memcpy(terminated, in, (size_t)len);
+
+	size_t utf16Length = 0;
+	WCHAR* utf16 = ConvertUtf8ToWCharAlloc(terminated, &utf16Length);
+	free(terminated);
+	if (!utf16 || utf16Length > INT32_MAX)
 	{
-		unsigned char one = utf8[i];
-		switch (one >> 4)
-		{
-			case 0x00:
-			case 0x01:
-			case 0x02:
-			case 0x03:
-			case 0x04:
-			case 0x05:
-			case 0x06:
-			case 0x07:
-				unicode[result_size++] = one;
-				break;
-			case 0x08:
-			case 0x09:
-			case 0x0a:
-			case 0x0b:
-				// case 0x0f:
-				/*
-				 * Bit pattern 10xx or 1111, which are illegal start bytes.
-				 * Note: 1111 is valid for normal UTF-8, but not the
-				 * modified UTF-8 used here.
-				 */
-				break;
-			case 0x0f:
-			case 0x0e:
-				// Bit pattern 111x, so there are two additional bytes.
-				if (i < (len - 2))
-				{
-					unsigned char two = utf8[i + 1];
-					unsigned char three = utf8[i + 2];
-					if ((two & 0xc0) == 0x80 && (three & 0xc0) == 0x80)
-					{
-						i += 2;
-						unicode[result_size++] =
-						    ((one & 0x0f) << 12) | ((two & 0x3f) << 6) | (three & 0x3f);
-					}
-				}
-				break;
-			case 0x0c:
-			case 0x0d:
-				// Bit pattern 110x, so there is one additional byte.
-				if (i < (len - 1))
-				{
-					unsigned char two = utf8[i + 1];
-					if ((two & 0xc0) == 0x80)
-					{
-						i += 1;
-						unicode[result_size++] = ((one & 0x1f) << 6) | (two & 0x3f);
-					}
-				}
-				break;
-		}
+		free(utf16);
+		return nullptr;
 	}
 
-	out = (*env)->NewString(env, unicode, result_size);
-	free(unicode);
-
+	jstring out = (*env)->NewString(env, (const jchar*)utf16, (jsize)utf16Length);
+	free(utf16);
 	return out;
 }

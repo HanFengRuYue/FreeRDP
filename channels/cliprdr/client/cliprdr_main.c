@@ -42,6 +42,8 @@
 const char type_FileGroupDescriptorW[] = "FileGroupDescriptorW";
 const char type_FileContents[] = "FileContents";
 
+#define POCKETRDP_CLIPRDR_MAX_PDU_BYTES ((1024u * 1024u) + 8u)
+
 CliprdrClientContext* cliprdr_get_client_interface(cliprdrPlugin* cliprdr)
 {
 	CliprdrClientContext* pInterface = nullptr;
@@ -979,6 +981,23 @@ cliprdr_client_file_contents_response(CliprdrClientContext* context,
 	return cliprdr_packet_send(cliprdr, s);
 }
 
+static UINT cliprdr_post_synthetic_format_data_fail(cliprdrPlugin* cliprdr)
+{
+	BYTE syntheticFail[8] = {
+		(BYTE)(CB_FORMAT_DATA_RESPONSE & 0xFFu),
+		(BYTE)((CB_FORMAT_DATA_RESPONSE >> 8) & 0xFFu),
+		(BYTE)(CB_RESPONSE_FAIL & 0xFFu),
+		(BYTE)((CB_RESPONSE_FAIL >> 8) & 0xFFu),
+		0,
+		0,
+		0,
+		0
+	};
+	return channel_client_post_message(cliprdr->MsgsHandle, syntheticFail, sizeof(syntheticFail),
+	                                   sizeof(syntheticFail),
+	                                   CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST);
+}
+
 static VOID VCAPITYPE cliprdr_virtual_channel_open_event_ex(LPVOID lpUserParam, DWORD openHandle,
                                                             UINT event, LPVOID pData,
                                                             UINT32 dataLength, UINT32 totalLength,
@@ -995,6 +1014,61 @@ static VOID VCAPITYPE cliprdr_virtual_channel_open_event_ex(LPVOID lpUserParam, 
 			{
 				WLog_Print(cliprdr->log, WLOG_ERROR, "error no match");
 				return;
+			}
+			if ((dataFlags & (CHANNEL_FLAG_SUSPEND | CHANNEL_FLAG_RESUME)) != 0)
+				break;
+			/* If an earlier oversized PDU never delivered CHANNEL_FLAG_LAST before a new PDU
+			 * starts, still synthesize CB_RESPONSE_FAIL so pending client requests unblock. */
+			if ((dataFlags & CHANNEL_FLAG_FIRST) != 0 && cliprdr->droppingOversizedPdu)
+			{
+				const UINT16 droppedType = cliprdr->droppingOversizedMsgType;
+				cliprdr->droppingOversizedPdu = FALSE;
+				cliprdr->droppingOversizedMsgType = 0;
+				if (droppedType == CB_FORMAT_DATA_RESPONSE)
+				{
+					if ((error = cliprdr_post_synthetic_format_data_fail(cliprdr)))
+					{
+						WLog_Print(cliprdr->log, WLOG_ERROR, "failed with error %" PRIu32 "",
+						           error);
+						break;
+					}
+				}
+			}
+			/* PocketRDP only exposes text clipboard data and applies the same 1 MiB payload
+			 * ceiling in its Android callback. Reject an oversized fragmented PDU before
+			 * channel_client_post_message allocates a totalLength-sized reassembly buffer, and
+			 * synthesize CB_RESPONSE_FAIL for CB_FORMAT_DATA_RESPONSE on the cliprdr worker
+			 * thread so the client clears clipboardRequestPending cleanly. */
+			if (cliprdr->droppingOversizedPdu || totalLength > POCKETRDP_CLIPRDR_MAX_PDU_BYTES)
+			{
+				if ((dataFlags & CHANNEL_FLAG_FIRST) != 0)
+				{
+					UINT16 msgType = 0;
+					if (pData && dataLength >= 2)
+					{
+						const BYTE* header = (const BYTE*)pData;
+						msgType = (UINT16)((UINT16)header[0] | ((UINT16)header[1] << 8));
+					}
+					cliprdr->droppingOversizedPdu = TRUE;
+					cliprdr->droppingOversizedMsgType = msgType;
+					WLog_Print(cliprdr->log, WLOG_WARN,
+					           "dropping oversized clipboard PDU (type=%" PRIu16 ", %" PRIu32
+					           " bytes)",
+					           msgType, totalLength);
+				}
+				if ((dataFlags & CHANNEL_FLAG_LAST) != 0)
+				{
+					const UINT16 droppedType = cliprdr->droppingOversizedMsgType;
+					cliprdr->droppingOversizedPdu = FALSE;
+					cliprdr->droppingOversizedMsgType = 0;
+					if (droppedType == CB_FORMAT_DATA_RESPONSE)
+					{
+						if ((error = cliprdr_post_synthetic_format_data_fail(cliprdr)))
+							WLog_Print(cliprdr->log, WLOG_ERROR, "failed with error %" PRIu32 "",
+							           error);
+					}
+				}
+				break;
 			}
 			if ((error = channel_client_post_message(cliprdr->MsgsHandle, pData, dataLength,
 			                                         totalLength, dataFlags)))
@@ -1041,6 +1115,9 @@ static UINT cliprdr_virtual_channel_event_connected(cliprdrPlugin* cliprdr,
 	if (status != CHANNEL_RC_OK)
 		return status;
 
+	cliprdr->droppingOversizedPdu = FALSE;
+	cliprdr->droppingOversizedMsgType = 0;
+
 	cliprdr->MsgsHandle = channel_client_create_handler(
 	    cliprdr->context->rdpcontext, cliprdr, cliprdr_order_recv, CLIPRDR_SVC_CHANNEL_NAME);
 	if (!cliprdr->MsgsHandle)
@@ -1059,6 +1136,9 @@ static UINT cliprdr_virtual_channel_event_disconnected(cliprdrPlugin* cliprdr)
 	UINT rc = 0;
 
 	WINPR_ASSERT(cliprdr);
+
+	cliprdr->droppingOversizedPdu = FALSE;
+	cliprdr->droppingOversizedMsgType = 0;
 
 	channel_client_quit_handler(cliprdr->MsgsHandle);
 	cliprdr->MsgsHandle = nullptr;

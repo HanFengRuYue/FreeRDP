@@ -7,7 +7,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 set(DRIVER ${MODULE_NAME}.c)
 
-set(TESTS TestVersion.c TestSettings.c TestUtils.c)
+set(TESTS TestVersion.c TestSettings.c TestUtils.c TestRdpUdp.c)
 
 if(BUILD_TESTING_INTERNAL)
   list(
@@ -21,12 +21,10 @@ if(BUILD_TESTING_INTERNAL)
     TestUpdateBitmap.c
     TestRdpPacketLengths.c
   )
-  if(WITH_RDPEUDP)
-    list(APPEND TESTS TestRdpUdp.c)
-  endif()
 endif()
 
-set(FUZZERS TestFuzzCoreClient.c TestFuzzCoreServer.c TestFuzzCoreGateway.c TestFuzzCryptoCertificateDataSetPEM.c)
+set(FUZZERS TestFuzzCoreClient.c TestFuzzCoreServer.c TestFuzzCoreGateway.c
+            TestFuzzCryptoCertificateDataSetPEM.c TestFuzzRdpUdp.c)
 
 # TestFuzzServer generates a live cert via winpr-tools (makecert).
 if(NOT WIN32 AND WITH_WINPR_TOOLS)

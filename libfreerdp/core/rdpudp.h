@@ -1,94 +1,181 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * RDP-UDP reliable transport ([MS-RDPEUDP] and [MS-RDPEUDP2])
+ * RDP-UDP client bootstrap
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0
  */
 
 #ifndef FREERDP_LIB_CORE_RDPUDP_H
 #define FREERDP_LIB_CORE_RDPUDP_H
 
-#include <winpr/wtypes.h>
-#include <winpr/winsock.h>
-#include <winpr/wlog.h>
-
 #include <freerdp/api.h>
+#include <freerdp/freerdp.h>
 
-/** @brief The client side of a reliable (RDP-UDP-R) connection.
- *
- * The SYN / SYN+ACK exchange always uses the [MS-RDPEUDP] datagram format. The version agreed
- * there decides the data phase: versions 1 and 2 keep using [MS-RDPEUDP], version 3 switches to
- * [MS-RDPEUDP2].
- *
- * The connection carries a byte stream (in this case a TLS session). The caller hands it chunks
- * no larger than rdpudp_get_max_payload(), each of which travels in one datagram, and gets the
- * peer's chunks back in order through the receive callback.
- *
- * Nothing in here is thread safe, the owner serializes all calls.
- */
-typedef struct rdp_udp rdpUdp;
+#include <winpr/wtypes.h>
+#include <winpr/stream.h>
+#include <winpr/winsock.h>
+
+#include "multitransport.h"
+
+typedef struct rdp_udp_tunnel rdpUdpTunnel;
 
 typedef enum
 {
-	RDPUDP_STATE_CLOSED,
-	RDPUDP_STATE_SYN_SENT,
-	RDPUDP_STATE_ESTABLISHED,
-	RDPUDP_STATE_FAILED
-} RDPUDP_STATE;
+	RDPUDP_TUNNEL_STATE_IDLE = 0,
+	RDPUDP_TUNNEL_STATE_SYN_SENT = 1,
+	RDPUDP_TUNNEL_STATE_SECURITY_HANDSHAKE = 2,
+	RDPUDP_TUNNEL_STATE_RDPEMT_CREATE = 3,
+	RDPUDP_TUNNEL_STATE_READY = 4,
+	RDPUDP_TUNNEL_STATE_ACTIVE = 5,
+	RDPUDP_TUNNEL_STATE_FAILED = 6,
+	RDPUDP_TUNNEL_STATE_CLOSED = 7
+} rdpUdpTunnelState;
 
-#define RDPUDP_PROTOCOL_VERSION_1 0x0001
-#define RDPUDP_PROTOCOL_VERSION_2 0x0002
-#define RDPUDP_PROTOCOL_VERSION_3 0x0101
+typedef struct
+{
+	UINT32 kind;
+	UINT32 state;
+	UINT32 negotiatedVersion;
+	UINT64 bytesReceived;
+	UINT64 bytesSent;
+	UINT64 packetsReceived;
+	UINT64 packetsSent;
+	UINT64 retransmits;
+	UINT64 fecRecovered;
+	UINT64 droppedPackets;
+	UINT64 srttMicros;
+	UINT64 idleMillis;
+} rdpUdpTunnelSnapshot;
 
-/** Receives one in-order chunk of the peer's stream. Returning FALSE fails the connection. */
-typedef BOOL (*rdpUdpReceiveFn)(void* custom, const BYTE* data, size_t length);
+enum
+{
+	RDPUDP_CLIENT_FAILURE_NONE = 0,
+	RDPUDP_CLIENT_FAILURE_UNSUPPORTED_PROTOCOL = 1,
+	RDPUDP_CLIENT_FAILURE_INVALID_ENDPOINT = 2,
+	RDPUDP_CLIENT_FAILURE_SOCKET_CONNECT = 3,
+	RDPUDP_CLIENT_FAILURE_SYN_SEND = 4,
+	RDPUDP_CLIENT_FAILURE_SYN_TIMEOUT = 5,
+	RDPUDP_CLIENT_FAILURE_SYN_RECV = 6,
+	RDPUDP_CLIENT_FAILURE_SYN_PARSE = 7,
+	RDPUDP_CLIENT_FAILURE_RESOURCE = 8,
+	RDPUDP_CLIENT_FAILURE_FINAL_ACK = 9,
+	RDPUDP_CLIENT_FAILURE_UNSUPPORTED_VERSION = 10,
+	RDPUDP_CLIENT_FAILURE_TLS_HANDSHAKE = 11,
+	RDPUDP_CLIENT_FAILURE_TUNNEL_REQUEST = 12,
+	RDPUDP_CLIENT_FAILURE_TUNNEL_RESPONSE = 13,
+	RDPUDP_CLIENT_FAILURE_TUNNEL_HR = 14,
+	RDPUDP_CLIENT_FAILURE_TRANSPORT_TIMEOUT = 15,
+	RDPUDP_CLIENT_FAILURE_UNSUPPORTED_ROUTE = 16
+};
 
-FREERDP_LOCAL void rdpudp_free(rdpUdp* udp);
+typedef struct
+{
+	BOOL socketOpened;
+	BOOL synAckReceived;
+	BOOL tlsHandshakeSucceeded;
+	BOOL tunnelCreateSucceeded;
+	BOOL lossy;
+	UINT16 requestedProtocol;
+	UINT16 negotiatedVersion;
+	UINT16 upstreamMtu;
+	UINT32 initialSequence;
+	UINT32 serverInitialSequence;
+	UINT64 packetsSent;
+	UINT64 packetsReceived;
+	UINT64 bytesSent;
+	UINT64 bytesReceived;
+	UINT64 retransmits;
+	UINT64 fecRecovered;
+	UINT64 droppedPackets;
+	UINT64 srttMicros;
+	UINT32 failureStage;
+	HRESULT tunnelHr;
+	int lastSocketError;
+} rdpUdpClientBootstrapResult;
 
-/** @param cookieHash the 32 byte [MS-RDPEUDP] cookieHash, or nullptr to only offer version 2 */
-WINPR_ATTR_MALLOC(rdpudp_free, 1)
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL rdpUdp* rdpudp_new(wLog* log, const BYTE* cookieHash, rdpUdpReceiveFn receive,
-                                 void* custom);
-
-/** Opens the socket and sends the SYN. */
-WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL rdpudp_connect(rdpUdp* udp, const struct sockaddr* addr, size_t addrlen);
+FREERDP_LOCAL rdpUdpTunnel* rdpudp_tunnel_begin(rdpRdp* rdp, UINT32 requestId,
+                                                UINT16 requestedProtocol,
+                                                const BYTE cookie[RDPUDP_COOKIE_LEN]);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL SOCKET rdpudp_get_socket(const rdpUdp* udp);
+FREERDP_LOCAL BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL RDPUDP_STATE rdpudp_get_state(const rdpUdp* udp);
+FREERDP_LOCAL HANDLE rdpudp_tunnel_get_event(const rdpUdpTunnel* tunnel);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL UINT16 rdpudp_get_version(const rdpUdp* udp);
+FREERDP_LOCAL rdpUdpTunnelState rdpudp_tunnel_get_state(const rdpUdpTunnel* tunnel);
 
-/** Largest chunk rdpudp_send() accepts, so the datagram stays within the negotiated MTU. */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL size_t rdpudp_get_max_payload(const rdpUdp* udp);
+FREERDP_LOCAL BOOL rdpudp_tunnel_pop_data(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity,
+                                          size_t* length);
 
-/** Milliseconds until a timer of this connection is due. */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL UINT32 rdpudp_get_timeout(const rdpUdp* udp);
+FREERDP_LOCAL BOOL rdpudp_tunnel_pop_autodetect(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity,
+                                                size_t* length);
 
-/** Reads every datagram waiting on the socket and runs the timers.
- *  @return FALSE once the connection has failed */
-WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL rdpudp_check(rdpUdp* udp);
+FREERDP_LOCAL void rdpudp_tunnel_set_active(rdpUdpTunnel* tunnel);
 
-/** Queues one chunk of the stream for reliable delivery. */
+FREERDP_LOCAL void rdpudp_tunnel_mark_failed(rdpUdpTunnel* tunnel, UINT32 stage);
+
+FREERDP_LOCAL void rdpudp_tunnel_snapshot(const rdpUdpTunnel* tunnel,
+                                          rdpUdpTunnelSnapshot* snapshot);
+
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL rdpudp_send(rdpUdp* udp, const BYTE* data, size_t length);
+FREERDP_LOCAL size_t rdpudp_tunnel_max_dvc_pdu_size(const rdpUdpTunnel* tunnel);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_tunnel_write_data(rdpUdpTunnel* tunnel, const BYTE* data, size_t length);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_tunnel_write_subheader(rdpUdpTunnel* tunnel, const BYTE* subHeader,
+                                                 size_t subHeaderLength);
+
+FREERDP_LOCAL void rdpudp_tunnel_abort(rdpUdpTunnel* tunnel);
+
+FREERDP_LOCAL const rdpUdpClientBootstrapResult* rdpudp_tunnel_stats(const rdpUdpTunnel* tunnel);
+
+FREERDP_LOCAL void rdpudp_tunnel_free(rdpUdpTunnel* tunnel);
+
+/* Deterministic wire-codec entry points used by the native protocol tests and fuzz harnesses. */
+FREERDP_API BOOL rdpudp_test_write_syn(wStream* s, UINT16 requestedProtocol,
+                                       const BYTE cookie[RDPUDP_COOKIE_LEN],
+                                       UINT32* initialSequence);
+FREERDP_API BOOL rdpudp_test_parse_syn_ack(const BYTE* data, size_t length,
+                                           UINT32 initialSequence,
+                                           rdpUdpClientBootstrapResult* result);
+WINPR_ATTR_NODISCARD
+FREERDP_API SOCKET rdpudp_test_connect_socket(rdpRdp* rdp, int* lastSocketError,
+                                              UINT32* failureStage);
+FREERDP_API UINT16 rdpudp_test_sequence16_distance(UINT16 from, UINT16 to);
+FREERDP_API UINT32 rdpudp_test_sequence32_distance(UINT32 from, UINT32 to);
+FREERDP_API BOOL rdpudp_test_write_create_request(wStream* s, UINT32 requestId,
+                                                  const BYTE cookie[RDPUDP_COOKIE_LEN]);
+FREERDP_API UINT8 rdpudp_test_v3_encode_prefix(UINT8 packetType, UINT8 shortLength);
+FREERDP_API BOOL rdpudp_test_v3_decode_prefix(UINT8 prefix, UINT8* packetType,
+                                              UINT8* shortLength);
+FREERDP_API BOOL rdpudp_test_v1_encode_ack_vector(BOOL receivedData, UINT32 ackVectorStart,
+                                                  UINT32 recvSequence, UINT32 recvAckHigh,
+                                                  const UINT32* presentSeqs, size_t presentCount,
+                                                  size_t maxRoom, BYTE* out, size_t outCapacity,
+                                                  size_t* outLength);
+FREERDP_API BOOL rdpudp_test_v1_decode_ack_vector(UINT32 sourceAck, const BYTE* vector,
+                                                  size_t vectorSize, const UINT32* pendingSeqs,
+                                                  size_t pendingCount, BOOL* ackedOut);
+FREERDP_API BOOL rdpudp_test_v1_send_segment_large_ack_vector(UINT16 negotiatedMtu,
+                                                              size_t alternatingGaps,
+                                                              size_t payloadLen,
+                                                              size_t* wireLenOut);
+FREERDP_API BOOL rdpudp_test_v1_lossy_skip_missing(UINT32 initialSeq, UINT32 arrivedSeq,
+                                                   UINT32* recvSeqOut, UINT32* recvReadSeqOut,
+                                                   UINT64* droppedOut);
+FREERDP_API BOOL rdpudp_test_v1_recv_edge_cases(void);
+FREERDP_API BOOL rdpudp_test_v3_sequence_and_wire(void);
+FREERDP_API BOOL rdpudp_test_dtls_bio_timers(void);
+FREERDP_API BOOL rdpudp_test_rdpemt_wire_frames(size_t framePayloadLen, BOOL withSubHeader,
+                                                size_t* queuedFramesOut, size_t* queuedBytesOut,
+                                                size_t* autoDetectCountOut);
+FREERDP_API size_t rdpudp_test_lossy_max_dvc_pdu_size(UINT16 negotiatedMtu);
 
 #endif /* FREERDP_LIB_CORE_RDPUDP_H */

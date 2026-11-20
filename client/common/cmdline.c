@@ -1346,7 +1346,8 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 		UINT32 flags = 0;
 		if (freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport))
 			flags =
-			    (TRANSPORT_TYPE_UDP_FECR | TRANSPORT_TYPE_UDP_FECL | TRANSPORT_TYPE_UDP_PREFERRED);
+			    (TRANSPORT_TYPE_UDP_FECR | TRANSPORT_TYPE_UDP_FECL |
+			     TRANSPORT_TYPE_UDP_PREFERRED | SOFTSYNC_TCP_TO_UDP);
 
 #if defined(WITH_RDPEUDP)
 		/* /multitransport advertises multitransport and declines the server's UDP,

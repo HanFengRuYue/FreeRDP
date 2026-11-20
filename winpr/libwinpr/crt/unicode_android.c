@@ -39,74 +39,144 @@ static int convert_int(JNIEnv* env, const void* data, size_t size, void* buffer,
 	WINPR_ASSERT(data || (size == 0));
 	WINPR_ASSERT(buffer || (buffersize == 0));
 
-	jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
-	jstring utf16 = (*env)->NewStringUTF(env, "UTF-16LE");
-	jclass stringClass = (*env)->FindClass(env, "java/lang/String");
-
-	if (!utf8 || !utf16 || !stringClass)
-	{
-		WLog_ERR(TAG, "utf8-%p, utf16=%p, stringClass=%p", utf8, utf16, stringClass);
+	if (!env || size > INT32_MAX)
 		return -1;
+
+	if ((*env)->PushLocalFrame(env, 16) != JNI_OK)
+	{
+		if ((*env)->ExceptionCheck(env))
+			(*env)->ExceptionClear(env);
+		WLog_ERR(TAG, "PushLocalFrame failed");
+		return -1;
+	}
+
+	int rc = -1;
+	jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
+	if (!utf8 || (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "NewStringUTF(UTF-8) failed");
+		rc = -1;
+		goto cleanup;
+	}
+
+	jstring utf16 = (*env)->NewStringUTF(env, "UTF-16LE");
+	if (!utf16 || (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "NewStringUTF(UTF-16LE) failed");
+		rc = -1;
+		goto cleanup;
+	}
+
+	jclass stringClass = (*env)->FindClass(env, "java/lang/String");
+	if (!stringClass || (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "FindClass(java/lang/String) failed");
+		rc = -1;
+		goto cleanup;
 	}
 
 	jmethodID constructorID =
 	    (*env)->GetMethodID(env, stringClass, "<init>", "([BLjava/lang/String;)V");
+	if (!constructorID || (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "GetMethodID(String.<init>) failed");
+		rc = -2;
+		goto cleanup;
+	}
+
 	jmethodID getBytesID =
 	    (*env)->GetMethodID(env, stringClass, "getBytes", "(Ljava/lang/String;)[B");
-	if (!constructorID || !getBytesID)
+	if (!getBytesID || (*env)->ExceptionCheck(env))
 	{
-		WLog_ERR(TAG, "constructorID=%p, getBytesID=%p", constructorID, getBytesID);
-		return -2;
+		WLog_ERR(TAG, "GetMethodID(String.getBytes) failed");
+		rc = -2;
+		goto cleanup;
 	}
 
-	jbyteArray ret = (*env)->NewByteArray(env, size);
-	if (!ret)
+	jbyteArray ret = (*env)->NewByteArray(env, (jsize)size);
+	if (!ret || (*env)->ExceptionCheck(env))
 	{
 		WLog_ERR(TAG, "NewByteArray(%" PRIuz ") failed", size);
-		return -3;
+		rc = -3;
+		goto cleanup;
 	}
 
-	(*env)->SetByteArrayRegion(env, ret, 0, size, data);
+	if (size > 0)
+	{
+		(*env)->SetByteArrayRegion(env, ret, 0, (jsize)size, (const jbyte*)data);
+		if ((*env)->ExceptionCheck(env))
+		{
+			WLog_ERR(TAG, "SetByteArrayRegion(%" PRIuz ") failed", size);
+			rc = -3;
+			goto cleanup;
+		}
+	}
 
 	jobject obj = (*env)->NewObject(env, stringClass, constructorID, ret, toUTF16 ? utf8 : utf16);
-	if (!obj)
+	if (!obj || (*env)->ExceptionCheck(env))
 	{
 		WLog_ERR(TAG, "NewObject(String, byteArray, UTF-%d) failed", toUTF16 ? 16 : 8);
-		return -4;
+		rc = -4;
+		goto cleanup;
 	}
 
-	jbyteArray res = (*env)->CallObjectMethod(env, obj, getBytesID, toUTF16 ? utf16 : utf8);
-	if (!res)
+	jbyteArray res =
+	    (jbyteArray)(*env)->CallObjectMethod(env, obj, getBytesID, toUTF16 ? utf16 : utf8);
+	if (!res || (*env)->ExceptionCheck(env))
 	{
 		WLog_ERR(TAG, "CallObjectMethod(String, getBytes, UTF-%d) failed", toUTF16 ? 16 : 8);
-		return -4;
+		rc = -4;
+		goto cleanup;
 	}
 
 	jsize rlen = (*env)->GetArrayLength(env, res);
+	if (rlen < 0 || (*env)->ExceptionCheck(env))
+	{
+		WLog_ERR(TAG, "GetArrayLength failed");
+		rc = -4;
+		goto cleanup;
+	}
+
 	if (buffersize > 0)
 	{
-		if (rlen > buffersize)
+		if ((size_t)rlen > buffersize)
 		{
 			SetLastError(ERROR_INSUFFICIENT_BUFFER);
-			return 0;
+			rc = 0;
+			goto cleanup;
 		}
-		rlen = MIN(rlen, buffersize);
-		(*env)->GetByteArrayRegion(env, res, 0, rlen, buffer);
+		if (rlen > 0)
+		{
+			(*env)->GetByteArrayRegion(env, res, 0, rlen, (jbyte*)buffer);
+			if ((*env)->ExceptionCheck(env))
+			{
+				WLog_ERR(TAG, "GetByteArrayRegion failed");
+				rc = -4;
+				goto cleanup;
+			}
+		}
 	}
 
 	if (toUTF16)
-		rlen /= sizeof(WCHAR);
+		rlen /= (jsize)sizeof(WCHAR);
 
-	return rlen;
+	rc = (int)rlen;
+
+cleanup:
+	if ((*env)->ExceptionCheck(env))
+		(*env)->ExceptionClear(env);
+	(*env)->PopLocalFrame(env, nullptr);
+	return rc;
 }
 
 static int convert(const void* data, size_t size, void* buffer, size_t buffersize, BOOL toUTF16)
 {
-	int rc;
+	int rc = -1;
 	JNIEnv* env = nullptr;
-	jboolean attached = winpr_jni_attach_thread(&env);
-	rc = convert_int(env, data, size, buffer, buffersize, toUTF16);
-	if (attached)
+	const jboolean attached = winpr_jni_attach_thread(&env);
+	if (env)
+		rc = convert_int(env, data, size, buffer, buffersize, toUTF16);
+	if (attached == JNI_TRUE)
 		winpr_jni_detach_thread();
 	return rc;
 }

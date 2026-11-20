@@ -729,6 +729,10 @@ owned by rdpRdp */
 	FREERDP_API BOOL freerdp_get_stats(const rdpRdp* rdp, UINT64* inBytes, UINT64* outBytes,
 	                                   UINT64* inPackets, UINT64* outPackets);
 
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_get_transport_snapshot(const rdpRdp* rdp, INT64* values,
+	                                                size_t count);
+
 	FREERDP_API void freerdp_get_version(int* major, int* minor, int* revision);
 
 	WINPR_ATTR_NODISCARD

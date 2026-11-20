@@ -28,16 +28,18 @@
 
 #include <freerdp/freerdp.h>
 #include <freerdp/multitransport.h>
-#if defined(WITH_RDPEUDP)
 #include <freerdp/channels/channels.h>
-#endif
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/utils/drdynvc.h>
 #include <freerdp/codec/zgfx.h>
 
+#include "../../../libfreerdp/core/rdp.h"
+#include "../../../libfreerdp/core/multitransport.h"
+
 #include "drdynvc_main.h"
 
 #define TAG CHANNELS_TAG("drdynvc.client")
+#define DRDYNVC_MAX_MESSAGE_SIZE (16u * 1024u * 1024u)
 
 /* drdynvc message queue ids */
 typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
@@ -70,6 +72,7 @@ static const char* channel_state2str(DVC_CHANNEL_STATE state)
 }
 
 static void dvcman_channel_free(DVCMAN_CHANNEL* channel);
+static void dvcman_channel_release(DVCMAN_CHANNEL* channel);
 
 static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL fromHashTableFn);
 static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr);
@@ -351,7 +354,7 @@ static void channelByIdCleanerFn(void* value)
 	if (channel)
 	{
 		dvcman_channel_close(channel, FALSE, TRUE);
-		dvcman_channel_free(channel);
+		dvcman_channel_release(channel);
 	}
 }
 
@@ -385,6 +388,15 @@ static IWTSVirtualChannelManager* dvcman_new(drdynvcPlugin* plugin)
 	obj = HashTable_ValueObject(dvcman->channelsById);
 	WINPR_ASSERT(obj);
 	obj->fnObjectFree = channelByIdCleanerFn;
+
+	dvcman->staticTunnelsByName = HashTable_New(TRUE);
+	if (!dvcman->staticTunnelsByName)
+		goto fail;
+	if (!HashTable_SetHashFunction(dvcman->staticTunnelsByName, HashTable_StringHash))
+		goto fail;
+	obj = HashTable_KeyObject(dvcman->staticTunnelsByName);
+	WINPR_ASSERT(obj);
+	obj->fnObjectEquals = HashTable_StringCompare;
 
 	dvcman->pool = StreamPool_New(TRUE, 10);
 	if (!dvcman->pool)
@@ -493,25 +505,12 @@ static void dvcman_channel_free(DVCMAN_CHANNEL* channel)
 	free(channel);
 }
 
-static void dvcman_channel_unref(DVCMAN_CHANNEL* channel)
+static void dvcman_channel_release(DVCMAN_CHANNEL* channel)
 {
-	WINPR_ASSERT(channel);
-	if (InterlockedDecrement(&channel->refCounter))
+	if (!channel)
 		return;
-
-	DVCMAN* dvcman = channel->dvcman;
-	if (dvcman)
-		HashTable_Remove(dvcman->channelsById, &channel->channel_id);
-}
-
-WINPR_ATTR_NODISCARD
-static UINT32 dvcman_channel_get_tunnel(DVCMAN_CHANNEL* channel)
-{
-	WINPR_ASSERT(channel);
-	EnterCriticalSection(&channel->lock);
-	const UINT32 tunnelType = channel->tunnelType;
-	LeaveCriticalSection(&channel->lock);
-	return tunnelType;
+	if (InterlockedDecrement(&channel->refCounter) == 0)
+		dvcman_channel_free(channel);
 }
 
 /* Waits for a message the channel is writing to be out, see DVCMAN_CHANNEL::tunnelType. */
@@ -539,8 +538,7 @@ static UINT dvcchannel_send_close(DVCMAN_CHANNEL* channel)
 
 	Stream_Write_UINT8(s, (CLOSE_REQUEST_PDU << 4) | 0x02);
 	Stream_Write_UINT32(s, channel->channel_id);
-	UINT32 tunnelType = dvcman_channel_get_tunnel(channel);
-	return drdynvc_send_on(drdynvc, s, &channel->stats, &tunnelType, FALSE);
+	return drdynvc_send(drdynvc, s, &channel->stats);
 }
 
 static void check_open_close_receive(DVCMAN_CHANNEL* channel)
@@ -566,6 +564,23 @@ static UINT dvcman_call_on_receive(DVCMAN_CHANNEL* channel, wStream* data)
 	WINPR_ASSERT(data);
 
 	channel->stats.packetsIn++;
+	if (channel->staticTunnel)
+	{
+		drdynvcPlugin* drdynvc = channel->dvcman ? channel->dvcman->drdynvc : nullptr;
+		rdpMultitransport* multi =
+		    (drdynvc && drdynvc->rdpcontext && drdynvc->rdpcontext->rdp)
+		        ? drdynvc->rdpcontext->rdp->multitransport
+		        : nullptr;
+		const size_t length = Stream_GetRemainingLength(data);
+		if (length == 0)
+			return CHANNEL_RC_OK;
+		/* Route static-VC-over-DVC delivery through multitransport's bounded main-loop queue
+		 * so freerdp_channels_data() is ALWAYS called on the FreeRDP main event loop. */
+		return (multi && multitransport_enqueue_static_vc_data(multi, channel->staticChannelId,
+		                                                       Stream_ConstPointer(data), length))
+		           ? CHANNEL_RC_OK
+		           : ERROR_INTERNAL_ERROR;
+	}
 
 	IWTSVirtualChannelCallback* cb = channel->channel_callback;
 	WINPR_ASSERT(cb);
@@ -581,11 +596,21 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 	DrdynvcClientContext* context = nullptr;
 
 	WINPR_ASSERT(channel);
-	switch (channel->state)
+
+	EnterCriticalSection(&channel->lock);
+	const DVC_CHANNEL_STATE prevState = channel->state;
+	if (prevState == DVC_CHANNEL_RUNNING)
+		channel->state = DVC_CHANNEL_CLOSED;
+	LeaveCriticalSection(&channel->lock);
+
+	switch (prevState)
 	{
 		case DVC_CHANNEL_INIT:
 			break;
 		case DVC_CHANNEL_RUNNING:
+			if (channel->staticTunnel && channel->dvcman && channel->dvcman->staticTunnelsByName)
+				HashTable_Remove(channel->dvcman->staticTunnelsByName, channel->channel_name);
+
 			if (channel->dvcman)
 			{
 				drdynvcPlugin* drdynvc = channel->dvcman->drdynvc;
@@ -611,8 +636,7 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 				           channel->channel_name, channel->channel_id);
 			}
 
-			channel->state = DVC_CHANNEL_CLOSED;
-
+			if (!channel->staticTunnel)
 			{
 				check_open_close_receive(channel);
 
@@ -622,12 +646,7 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 					error = IFCALLRESULT(CHANNEL_RC_OK, cb->OnClose, cb);
 			}
 
-#if defined(WITH_RDPEUDP)
-			/* not announced to the application, see dvcman_create_channel */
-			if (channel->staticBridge)
-				context = nullptr;
-#endif
-			if (channel->dvcman && channel->dvcman->drdynvc)
+			if (!channel->staticTunnel && channel->dvcman && channel->dvcman->drdynvc)
 			{
 				if (context)
 				{
@@ -636,8 +655,11 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 				}
 			}
 
-			if (!fromHashTableFn)
-				dvcman_channel_unref(channel);
+			if (!fromHashTableFn && channel->dvcman && channel->dvcman->channelsById)
+			{
+				const UINT32 channelId = channel->channel_id;
+				HashTable_Remove(channel->dvcman->channelsById, &channelId);
+			}
 			break;
 		case DVC_CHANNEL_CLOSED:
 			break;
@@ -705,6 +727,7 @@ static void dvcman_clear(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pCha
 	WINPR_UNUSED(drdynvc);
 
 	HashTable_Clear(dvcman->channelsById);
+	HashTable_Clear(dvcman->staticTunnelsByName);
 	ArrayList_Clear(dvcman->plugins);
 	ArrayList_Clear(dvcman->plugin_names);
 	HashTable_Clear(dvcman->listeners);
@@ -718,6 +741,7 @@ static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChan
 	WINPR_UNUSED(drdynvc);
 
 	HashTable_Free(dvcman->channelsById);
+	HashTable_Free(dvcman->staticTunnelsByName);
 	ArrayList_Free(dvcman->plugins);
 	ArrayList_Free(dvcman->plugin_names);
 	HashTable_Free(dvcman->listeners);
@@ -775,8 +799,11 @@ static UINT dvcman_write_channel(IWTSVirtualChannel* pChannel, ULONG cbSize, con
 		return CHANNEL_RC_BAD_CHANNEL;
 
 	EnterCriticalSection(&(channel->lock));
-	status = drdynvc_write_data(channel->dvcman->drdynvc, channel->channel_id, channel->tunnelType,
-	                            pBuffer, cbSize, &close, &channel->stats);
+	if (channel->state == DVC_CHANNEL_RUNNING && channel->dvcman && channel->dvcman->drdynvc)
+		status = drdynvc_write_data(channel->dvcman->drdynvc, channel->channel_id,
+		                            channel->tunnelType, pBuffer, cbSize, &close, &channel->stats);
+	else
+		status = CHANNEL_RC_BAD_CHANNEL;
 	LeaveCriticalSection(&(channel->lock));
 	/* Close delayed, it removes the channel struct */
 	if (close)
@@ -878,212 +905,88 @@ static DrdynvcClientChannelStat* drdynvc_get_channel_stats(DrdynvcClientContext*
 	return args.stats;
 }
 
-#if defined(WITH_RDPEUDP)
-/* [MS-RDPEDYC] 3.1.5.4: a server tunnelling static virtual channel traffic opens a dynamic
- * channel with the name of a static one for it, and both ends then send and receive that static
- * channel's data on the dynamic channel. Servers have been seen doing so also when the client did
- * not advertise TRANSPORTTYPE_UDP_PREFERRED, so with UDP multitransport any such channel is
- * taken: what arrives on it is handed to the static channel's plugin as if it had come on the
- * static channel, and what the plugin writes goes out on it (freerdp_channels_set_static_bridge).
- * Windows 11 reads the clipboard's answers only there. Without UDP multitransport such a channel
- * is refused, as any channel without a listener. */
-typedef struct
-{
-	IWTSVirtualChannelCallback iface;
-	freerdp* instance;
-	UINT16 staticChannelId;
-	char staticChannelName[CHANNEL_NAME_LEN + 1];
-
-	/* the custom of the sends it set; the static channel owns it, here it is only compared */
-	void* target;
-	/* target until dvcman_static_bridge_publish sets it, owned here until then */
-	void* pending;
-} DVCMAN_STATIC_BRIDGE;
-
-/* What the static channel's sends are passed, see dvcman_static_bridge_send. */
-typedef struct
-{
-	drdynvcPlugin* drdynvc;
-	UINT32 channelId;
-} DVCMAN_STATIC_BRIDGE_TARGET;
-
-/* [MS-RDPEDYC] 3.1.5.4.2: the static channel's data is sent on the dynamic channel that carries
- * it. Called for each message the static channel's plugin writes; one for a dynamic channel that
- * closed since is discarded. */
-WINPR_ATTR_NODISCARD
-static BOOL dvcman_static_bridge_send(void* custom, const BYTE* data, size_t length)
-{
-	const DVCMAN_STATIC_BRIDGE_TARGET* target = custom;
-	WINPR_ASSERT(target);
-	WINPR_ASSERT(target->drdynvc);
-
-	if (length > UINT32_MAX)
-		return FALSE;
-
-	/* the reference keeps the channel, the table is not held while it writes */
-	IWTSVirtualChannelManager* mgr = target->drdynvc->channel_mgr;
-	DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(mgr, target->channelId, TRUE);
-	if (!channel)
-		return TRUE;
-	dvcman_return_channel(mgr, channel);
-
-	UINT rc = CHANNEL_RC_OK;
-	if ((channel->state == DVC_CHANNEL_RUNNING) && channel->staticBridge)
-		rc = dvcman_write_channel(&channel->iface, (ULONG)length, data, nullptr);
-	dvcman_channel_unref(channel);
-	return rc == CHANNEL_RC_OK;
-}
-
-/* One chunk for the static channel, with the Channel PDU Header flags and total length it would
- * have had there. A plugin that closed its static channel takes no data, which is then
- * discarded ([MS-RDPEDYC] 3.1.5.4.5). */
-static void dvcman_static_bridge_deliver(DVCMAN_STATIC_BRIDGE* bridge, const BYTE* data,
-                                         size_t length, UINT32 flags, size_t totalLength)
-{
-	WINPR_ASSERT(bridge);
-
-	if ((length > 0) && !freerdp_channels_data(bridge->instance, bridge->staticChannelId, data,
-	                                           length, flags, totalLength))
-		WLog_DBG(TAG, "static channel %" PRIu16 " took no data, %" PRIuz " bytes discarded",
-		         bridge->staticChannelId, length);
-}
-
-/* dvcman_receive_channel_data hands a bridge its chunks without this, see
- * dvcman_static_bridge_receive; anything else is one whole message. */
-WINPR_ATTR_NODISCARD
-static UINT dvcman_static_bridge_on_data(IWTSVirtualChannelCallback* pChannelCallback,
-                                         wStream* data)
-{
-	WINPR_ASSERT(data);
-	const size_t length = Stream_GetRemainingLength(data);
-	dvcman_static_bridge_deliver((DVCMAN_STATIC_BRIDGE*)pChannelCallback, Stream_ConstPointer(data),
-	                             length, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, length);
-	return CHANNEL_RC_OK;
-}
-
-/* [MS-RDPEDYC] 3.1.5.4.2: the data is not reassembled, each chunk of the data PDUs goes to the
- * static channel as it came so that its endpoint reassembles it. 3.1.5.4.4: CHANNEL_FLAG_FIRST
- * comes from a DATA_FIRST PDU or a DATA PDU with a whole message, CHANNEL_FLAG_LAST from the DATA
- * PDU that completes the message. */
-WINPR_ATTR_NODISCARD
-static UINT dvcman_static_bridge_receive(DVCMAN_CHANNEL* channel, wStream* data)
-{
-	WINPR_ASSERT(channel);
-	WINPR_ASSERT(data);
-
-	const size_t length = Stream_GetRemainingLength(data);
-	UINT32 flags = CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST;
-	size_t totalLength = length;
-
-	if (channel->bridgeFragmented)
-	{
-		if (length > channel->dvc_data_length - channel->bridgeReceived)
-		{
-			WLog_Print(channel->dvcman->drdynvc->log, WLOG_ERROR,
-			           "data exceeding declared length!");
-			channel->bridgeFragmented = FALSE;
-			return ERROR_INVALID_DATA;
-		}
-
-		flags = (channel->bridgeReceived == 0) ? CHANNEL_FLAG_FIRST : 0;
-		channel->bridgeReceived += (UINT32)length;
-		totalLength = channel->dvc_data_length;
-		channel->stats.fragmentsIn++;
-		if (channel->bridgeReceived >= channel->dvc_data_length)
-		{
-			flags |= CHANNEL_FLAG_LAST;
-			channel->bridgeFragmented = FALSE;
-		}
-	}
-	if (flags & CHANNEL_FLAG_LAST)
-		channel->stats.packetsIn++;
-
-	dvcman_static_bridge_deliver((DVCMAN_STATIC_BRIDGE*)channel->channel_callback,
-	                             Stream_ConstPointer(data), length, flags, totalLength);
-	return CHANNEL_RC_OK;
-}
-
-WINPR_ATTR_NODISCARD
-static UINT dvcman_static_bridge_on_close(IWTSVirtualChannelCallback* pChannelCallback)
-{
-	DVCMAN_STATIC_BRIDGE* bridge = (DVCMAN_STATIC_BRIDGE*)pChannelCallback;
-	WINPR_ASSERT(bridge);
-
-	/* the static channel sends on itself again (3.1.5.4.5), unless it is gone already or another
-	 * dynamic channel carries it since */
-	if (bridge->target &&
-	    !freerdp_channels_set_static_bridge(bridge->instance, bridge->staticChannelName, nullptr,
-	                                        nullptr, bridge->target))
-		WLog_DBG(TAG, "static channel %s is gone already", bridge->staticChannelName);
-	free(bridge->pending);
-	free(bridge);
-	return CHANNEL_RC_OK;
-}
-
-/* [MS-RDPEDYC] 3.1.5.4.2: the static channel's sends move to the dynamic channel once the
- * Create Response is out, so none reaches the server ahead of it. */
-static void dvcman_static_bridge_publish(drdynvcPlugin* drdynvc, DVCMAN_CHANNEL* channel)
+static void dvcman_publish_static_tunnel(drdynvcPlugin* drdynvc, DVCMAN_CHANNEL* channel)
 {
 	WINPR_ASSERT(drdynvc);
 	WINPR_ASSERT(channel);
 
-	if (!channel->staticBridge)
+	if (!channel->staticTunnel || !channel->dvcman || !channel->dvcman->staticTunnelsByName)
 		return;
-	DVCMAN_STATIC_BRIDGE* bridge = (DVCMAN_STATIC_BRIDGE*)channel->channel_callback;
-	WINPR_ASSERT(bridge);
-	void* target = bridge->pending;
-	bridge->pending = nullptr;
-	if (target && freerdp_channels_set_static_bridge(bridge->instance, bridge->staticChannelName,
-	                                                 dvcman_static_bridge_send, free, target))
-		bridge->target = target;
-	else
+
+	EnterCriticalSection(&channel->lock);
+	const BOOL running = channel->state == DVC_CHANNEL_RUNNING;
+	LeaveCriticalSection(&channel->lock);
+	if (!running)
+		return;
+
+	if (!HashTable_Insert(channel->dvcman->staticTunnelsByName, channel->channel_name, channel))
 	{
-		WLog_Print(drdynvc->log, WLOG_WARN,
-		           "static channel %s goes on sending on itself, the server may not read it",
-		           bridge->staticChannelName);
-		free(target);
+		WLog_Print(drdynvc->log, WLOG_WARN, "failed to publish static VC tunnel '%s'",
+		           channel->channel_name);
+		return;
 	}
+	WLog_INFO(TAG, "static VC '%s' tunneled through DVC id=%" PRIu32, channel->channel_name,
+	          channel->channel_id);
 }
 
-/* A bridge for a dynamic channel named like a joined static channel, nullptr for any other. */
-WINPR_ATTR_NODISCARD
-static DVCMAN_STATIC_BRIDGE* dvcman_static_bridge_new(drdynvcPlugin* drdynvc,
-                                                      const char* ChannelName)
+static DVCMAN_CHANNEL* dvcman_create_static_tunnel_channel(
+    drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId,
+    const char* ChannelName, UINT* res)
 {
 	WINPR_ASSERT(drdynvc);
+	WINPR_ASSERT(pChannelMgr);
 	WINPR_ASSERT(ChannelName);
+	WINPR_ASSERT(res);
 
-	/* the channel that carries the dynamic ones stays static (3.1.5.4.2) */
-	if (_stricmp(ChannelName, DRDYNVC_SVC_CHANNEL_NAME) == 0)
+	DVCMAN* dvcman = (DVCMAN*)pChannelMgr;
+	rdpSettings* settings = drdynvc->rdpcontext ? drdynvc->rdpcontext->settings : nullptr;
+	freerdp* instance = drdynvc->rdpcontext ? drdynvc->rdpcontext->instance : nullptr;
+	if (!settings || !instance ||
+	    !freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) ||
+	    (freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) & SOFTSYNC_TCP_TO_UDP) ==
+	        0 ||
+	    strnlen(ChannelName, CHANNEL_NAME_LEN + 1) > CHANNEL_NAME_LEN)
+	{
+		*res = ERROR_NOT_FOUND;
 		return nullptr;
-	if (!drdynvc->rdpcontext || !drdynvc->rdpcontext->instance)
-		return nullptr;
+	}
 
-	/* only along with UDP multitransport: Soft-Sync, which the tunnelling goes with (3.1.5.4.1),
-	 * is negotiated when both ends do it */
-	const rdpSettings* settings = drdynvc->rdpcontext->settings;
-	if (!settings || !freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) ||
-	    ((freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) &
-	      SOFTSYNC_TCP_TO_UDP) == 0))
+	const UINT16 staticChannelId = freerdp_channels_get_id_by_name(instance, ChannelName);
+	const UINT16 drdynvcChannelId =
+	    freerdp_channels_get_id_by_name(instance, DRDYNVC_SVC_CHANNEL_NAME);
+	DVCMAN_CHANNEL* existing = dvcman_get_channel_by_id(pChannelMgr, ChannelId, FALSE);
+	if (existing)
+		dvcman_return_channel(pChannelMgr, existing);
+	if (staticChannelId == 0 || staticChannelId == drdynvcChannelId || existing != nullptr ||
+	    HashTable_GetItemValue(dvcman->staticTunnelsByName, ChannelName) != nullptr)
+	{
+		*res = ERROR_NOT_FOUND;
 		return nullptr;
+	}
 
-	freerdp* instance = drdynvc->rdpcontext->instance;
-	const UINT16 id = freerdp_channels_get_id_by_name(instance, ChannelName);
-	if (id == 0)
+	DVCMAN_CHANNEL* channel =
+	    dvcman_channel_new(drdynvc, pChannelMgr, ChannelId, ChannelName);
+	if (!channel)
+	{
+		*res = CHANNEL_RC_NO_MEMORY;
 		return nullptr;
+	}
+	channel->iface.Write = dvcman_write_channel;
+	channel->iface.Close = dvcman_close_channel_iface;
+	channel->staticTunnel = TRUE;
+	channel->staticChannelId = staticChannelId;
+	channel->state = DVC_CHANNEL_RUNNING;
+	if (!HashTable_Insert(dvcman->channelsById, &channel->channel_id, channel))
+	{
+		dvcman_channel_free(channel);
+		*res = ERROR_INTERNAL_ERROR;
+		return nullptr;
+	}
 
-	DVCMAN_STATIC_BRIDGE* bridge = calloc(1, sizeof(DVCMAN_STATIC_BRIDGE));
-	if (!bridge)
-		return nullptr;
-	bridge->iface.OnDataReceived = dvcman_static_bridge_on_data;
-	bridge->iface.OnClose = dvcman_static_bridge_on_close;
-	bridge->instance = instance;
-	bridge->staticChannelId = id;
-	(void)_snprintf(bridge->staticChannelName, sizeof(bridge->staticChannelName), "%s",
-	                ChannelName);
-	return bridge;
+	/* Published to staticTunnelsByName only after CREATE_RESPONSE_PDU is queued/sent. */
+	*res = CHANNEL_RC_OK;
+	return channel;
 }
-#endif
 
 /**
  * Function description
@@ -1108,18 +1011,11 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 	 * ChannelId leaves no state behind and the server may reuse it. */
 	DVCMAN_LISTENER* listener =
 	    (DVCMAN_LISTENER*)HashTable_GetItemValue(dvcman->listeners, ChannelName);
-#if defined(WITH_RDPEUDP)
-	/* or a static channel to carry */
-	DVCMAN_STATIC_BRIDGE* bridge =
-	    listener ? nullptr : dvcman_static_bridge_new(drdynvc, ChannelName);
-	if (!listener && !bridge)
-#else
 	if (!listener)
-#endif
 	{
 		HashTable_Unlock(dvcman->listeners);
-		*res = ERROR_NOT_FOUND;
-		return nullptr;
+		return dvcman_create_static_tunnel_channel(drdynvc, pChannelMgr, ChannelId, ChannelName,
+		                                           res);
 	}
 
 	DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(pChannelMgr, ChannelId, FALSE);
@@ -1170,32 +1066,6 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 	channel->iface.Close = dvcman_close_channel_iface;
 	bAccept = TRUE;
 
-#if defined(WITH_RDPEUDP)
-	if (bridge)
-	{
-		/* No OnChannelConnected: clients take the pInterface of a channel named like a static
-		 * one for that channel's interface, and a bridge has none. */
-		WLog_Print(drdynvc->log, WLOG_INFO,
-		           "dynamic channel %" PRIu32 " carries the data of static channel %s",
-		           channel->channel_id, ChannelName);
-		channel->staticBridge = TRUE;
-		channel->state = DVC_CHANNEL_RUNNING;
-		channel->channel_callback = &bridge->iface;
-
-		/* published once the Create Response is out, see dvcman_static_bridge_publish */
-		DVCMAN_STATIC_BRIDGE_TARGET* target = calloc(1, sizeof(DVCMAN_STATIC_BRIDGE_TARGET));
-		if (target)
-		{
-			target->drdynvc = drdynvc;
-			target->channelId = channel->channel_id;
-		}
-		bridge->pending = target;
-		bridge = nullptr;
-		*res = CHANNEL_RC_OK;
-		goto out;
-	}
-#endif
-
 	*res = listener->listener_callback->OnNewChannelConnection(
 	    listener->listener_callback, &channel->iface, nullptr, &bAccept, &pCallback);
 
@@ -1204,7 +1074,8 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 		WLog_Print(drdynvc->log, WLOG_ERROR,
 		           "OnNewChannelConnection failed with error %" PRIu32 "!", *res);
 		*res = ERROR_INTERNAL_ERROR;
-		dvcman_channel_unref(channel);
+		const UINT32 chId = channel->channel_id;
+		HashTable_Remove(dvcman->channelsById, &chId);
 		channel = nullptr;
 		goto out;
 	}
@@ -1213,7 +1084,8 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 	{
 		WLog_Print(drdynvc->log, WLOG_ERROR, "OnNewChannelConnection returned with bAccept FALSE!");
 		*res = ERROR_INTERNAL_ERROR;
-		dvcman_channel_unref(channel);
+		const UINT32 chId = channel->channel_id;
+		HashTable_Remove(dvcman->channelsById, &chId);
 		channel = nullptr;
 		goto out;
 	}
@@ -1235,9 +1107,6 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 out:
 	HashTable_Unlock(dvcman->listeners);
 	HashTable_Unlock(dvcman->channelsById);
-#if defined(WITH_RDPEUDP)
-	free(bridge);
-#endif
 
 	return channel;
 }
@@ -1256,6 +1125,8 @@ static UINT dvcman_open_channel(drdynvcPlugin* drdynvc, DVCMAN_CHANNEL* channel)
 	WINPR_ASSERT(channel);
 	if (channel->state == DVC_CHANNEL_RUNNING)
 	{
+		if (channel->staticTunnel)
+			return CHANNEL_RC_OK;
 		IWTSVirtualChannelCallback* pCallback = channel->channel_callback;
 
 		if (pCallback->OnOpen)
@@ -1288,16 +1159,8 @@ static UINT dvcman_receive_channel_data_first(DVCMAN_CHANNEL* channel, UINT32 le
 {
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(channel->dvcman);
-#if defined(WITH_RDPEUDP)
-	if (channel->staticBridge)
-	{
-		/* not reassembled here, see dvcman_static_bridge_receive */
-		channel->dvc_data_length = length;
-		channel->bridgeReceived = 0;
-		channel->bridgeFragmented = TRUE;
-		return CHANNEL_RC_OK;
-	}
-#endif
+	if (length == 0 || length > DRDYNVC_MAX_MESSAGE_SIZE)
+		return ERROR_INVALID_DATA;
 	if (channel->dvc_data)
 		Stream_Release(channel->dvc_data);
 
@@ -1330,10 +1193,6 @@ static UINT dvcman_receive_channel_data(DVCMAN_CHANNEL* channel, wStream* data,
 	WINPR_ASSERT(channel->dvcman);
 
 	channel->stats.bytesIn += Stream_Length(data);
-#if defined(WITH_RDPEUDP)
-	if (channel->staticBridge)
-		return dvcman_static_bridge_receive(channel, data);
-#endif
 	if (channel->dvc_data)
 	{
 		drdynvcPlugin* drdynvc = channel->dvcman->drdynvc;
@@ -1446,6 +1305,32 @@ static UINT drdynvc_send(drdynvcPlugin* drdynvc, wStream* s, DVCMAN_CHANNEL_STAT
 	}
 }
 
+static UINT drdynvc_send_data_pdu_pinned(drdynvcPlugin* drdynvc, wStream* s,
+                                         DVCMAN_CHANNEL_STATS* stats, UINT32 routeMask)
+{
+	if (!drdynvc || !s)
+		return CHANNEL_RC_BAD_CHANNEL_HANDLE;
+	if (routeMask != 0)
+	{
+		rdpMultitransport* multi =
+		    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+		        ? drdynvc->rdpcontext->rdp->multitransport
+		        : nullptr;
+		const size_t length = Stream_GetPosition(s);
+		if (!multi ||
+		    !multitransport_send_dvc_data_pinned(multi, routeMask, Stream_Buffer(s), length))
+		{
+			Stream_Release(s);
+			return ERROR_INTERNAL_ERROR;
+		}
+		if (stats)
+			stats->bytesOut += length;
+		Stream_Release(s);
+		return CHANNEL_RC_OK;
+	}
+	return drdynvc_send(drdynvc, s, stats);
+}
+
 /**
  * Ends the session over data of a tunnelled channel that can no longer be sent in order. The
  * client then reconnects, which is how the main connection handles a broken transport too.
@@ -1522,16 +1407,22 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 	dvcman = (DVCMAN*)drdynvc->channel_mgr;
 	WINPR_ASSERT(dvcman);
 
-	/* All fragments of one message take the same way, so a message never starts on one
-	 * transport and continues on the other. */
-	if ((tunnelType != 0) &&
-	    (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, tunnelType) !=
-	     FREERDP_MULTITRANSPORT_TUNNEL_READY))
-		tunnelType = 0;
+	/* Resolve transport and MTU chunk budget ONCE per DVC message so DATA_FIRST_PDU and all
+	 * subsequent DATA_PDU fragments stay pinned to the exact same transport and fit UDP-L MTU. */
+	WINPR_UNUSED(tunnelType);
+	rdpMultitransport* multi =
+	    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+	        ? drdynvc->rdpcontext->rdp->multitransport
+	        : nullptr;
+	size_t maxChunkLen = CHANNEL_CHUNK_LENGTH;
+	const UINT32 routeMask =
+	    multi ? multitransport_resolve_dvc_route(multi, ChannelId, &maxChunkLen) : 0;
+	if (maxChunkLen < 32 || maxChunkLen > CHANNEL_CHUNK_LENGTH)
+		maxChunkLen = CHANNEL_CHUNK_LENGTH;
 
 	WLog_Print(drdynvc->log, WLOG_TRACE, "write_data: ChannelId=%" PRIu32 " size=%" PRIu32 "",
 	           ChannelId, dataSize);
-	wStream* data_out = StreamPool_Take(dvcman->pool, CHANNEL_CHUNK_LENGTH);
+	wStream* data_out = StreamPool_Take(dvcman->pool, maxChunkLen);
 
 	if (!data_out)
 	{
@@ -1553,7 +1444,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 		*close = TRUE;
 		Stream_Release(data_out);
 	}
-	else if (dataSize <= CHANNEL_CHUNK_LENGTH - pos)
+	else if (dataSize <= maxChunkLen - pos)
 	{
 		Stream_ResetPosition(data_out);
 		Stream_Write_UINT8(data_out, (DATA_PDU << 4) | cbChId);
@@ -1564,7 +1455,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 		}
 		Stream_Write(data_out, data, dataSize);
 		stats->packetsOut++;
-		status = drdynvc_send_on(drdynvc, data_out, stats, &tunnelType, FALSE);
+		status = drdynvc_send_data_pdu_pinned(drdynvc, data_out, stats, routeMask);
 	}
 	else
 	{
@@ -1582,9 +1473,10 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 		}
 
 		{
-			WINPR_ASSERT(pos <= CHANNEL_CHUNK_LENGTH);
+			WINPR_ASSERT(pos <= maxChunkLen);
 			const uint32_t chunkLength =
-			    CHANNEL_CHUNK_LENGTH - WINPR_ASSERTING_INT_CAST(uint32_t, pos);
+			    WINPR_ASSERTING_INT_CAST(uint32_t, maxChunkLen) -
+			    WINPR_ASSERTING_INT_CAST(uint32_t, pos);
 			Stream_Write(data_out, data, chunkLength);
 
 			data += chunkLength;
@@ -1593,11 +1485,11 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 		if (dataSize > 0)
 			stats->fragmentsOut++;
 
-		status = drdynvc_send_on(drdynvc, data_out, stats, &tunnelType, FALSE);
+		status = drdynvc_send_data_pdu_pinned(drdynvc, data_out, stats, routeMask);
 
 		while (status == CHANNEL_RC_OK && dataSize > 0)
 		{
-			data_out = StreamPool_Take(dvcman->pool, CHANNEL_CHUNK_LENGTH);
+			data_out = StreamPool_Take(dvcman->pool, maxChunkLen);
 
 			if (!data_out)
 			{
@@ -1623,8 +1515,9 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 
 			uint32_t chunkLength = dataSize;
 
-			WINPR_ASSERT(pos <= CHANNEL_CHUNK_LENGTH);
-			const uint32_t clen = CHANNEL_CHUNK_LENGTH - WINPR_ASSERTING_INT_CAST(uint32_t, pos);
+			WINPR_ASSERT(pos <= maxChunkLen);
+			const uint32_t clen = WINPR_ASSERTING_INT_CAST(uint32_t, maxChunkLen) -
+			                      WINPR_ASSERTING_INT_CAST(uint32_t, pos);
 			if (chunkLength > clen)
 			{
 				stats->fragmentsOut++;
@@ -1637,7 +1530,7 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 			data += chunkLength;
 			dataSize -= chunkLength;
 
-			status = drdynvc_send_on(drdynvc, data_out, stats, &tunnelType, TRUE);
+			status = drdynvc_send_data_pdu_pinned(drdynvc, data_out, stats, routeMask);
 		}
 	}
 
@@ -1869,16 +1762,17 @@ static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UIN
 	{
 		WLog_Print(drdynvc->log, WLOG_ERROR, "VirtualChannelWriteEx failed with %s [%08" PRIX32 "]",
 		           WTSErrorToString(status), status);
-		if (channel_status == CHANNEL_RC_OK)
-			dvcman_channel_unref(channel);
+		if (channel_status == CHANNEL_RC_OK && channel)
+		{
+			const UINT32 chId = channel->channel_id;
+			HashTable_Remove(dvcman->channelsById, &chId);
+		}
 		return status;
 	}
 
-	if (channel_status == CHANNEL_RC_OK)
+	if (channel_status == CHANNEL_RC_OK && channel)
 	{
-#if defined(WITH_RDPEUDP)
-		dvcman_static_bridge_publish(drdynvc, channel);
-#endif
+		dvcman_publish_static_tunnel(drdynvc, channel);
 		if ((status = dvcman_open_channel(drdynvc, channel)))
 		{
 			WLog_Print(drdynvc->log, WLOG_ERROR,
@@ -1973,8 +1867,8 @@ static UINT drdynvc_process_data_first(drdynvcPlugin* drdynvc, int Sp, int cbChI
 out:
 	if (shouldFree)
 		Stream_Free(s, TRUE);
-	dvcman_channel_unref(channel);
 	dvcman_return_channel(drdynvc->channel_mgr, channel);
+	dvcman_channel_release(channel);
 	return status;
 }
 
@@ -2056,8 +1950,8 @@ static UINT drdynvc_process_data(drdynvcPlugin* drdynvc, int Sp, int cbChId, wSt
 out:
 	if (shouldFree)
 		Stream_Free(s, TRUE);
-	dvcman_channel_unref(channel);
 	dvcman_return_channel(drdynvc->channel_mgr, channel);
+	dvcman_channel_release(channel);
 	return status;
 }
 
@@ -2093,8 +1987,8 @@ static UINT drdynvc_process_close_request(drdynvcPlugin* drdynvc, int Sp, int cb
 	if (tunnelType != 0)
 		dvcman_channel_set_tunnel(channel, tunnelType);
 	dvcman_channel_close(channel, TRUE, FALSE);
-	dvcman_channel_unref(channel);
 	dvcman_return_channel(drdynvc->channel_mgr, channel);
+	dvcman_channel_release(channel);
 	return CHANNEL_RC_OK;
 }
 
@@ -2193,7 +2087,12 @@ static UINT drdynvc_receive_tunnel_pdu(drdynvcPlugin* drdynvc, wStream* s, UINT3
 	WINPR_ASSERT(drdynvc);
 	WINPR_ASSERT(s);
 
-	if (drdynvc_soft_sync_negotiated(drdynvc) && !drdynvc->softSyncDone)
+	BOOL softSyncDone = FALSE;
+	EnterCriticalSection(&drdynvc->softSyncLock);
+	softSyncDone = drdynvc->softSyncDone;
+	LeaveCriticalSection(&drdynvc->softSyncLock);
+
+	if (drdynvc_soft_sync_negotiated(drdynvc) && !softSyncDone)
 	{
 		/* Reading on without the request would interleave tunnel and TCP data in no defined
 		 * order, so a server that never sends it ends the session. */
@@ -2220,195 +2119,6 @@ static UINT drdynvc_receive_tunnel_pdu(drdynvcPlugin* drdynvc, wStream* s, UINT3
 	return error;
 }
 
-/* Moves a channel's data to a tunnel, if the channel exists. The lookup and the move happen under
- * the channel table's lock, so the channel cannot go away in between. */
-static void dvcman_move_channel_to_tunnel(drdynvcPlugin* drdynvc, UINT32 channelId,
-                                          UINT32 tunnelType)
-{
-	WINPR_ASSERT(drdynvc);
-	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
-	WINPR_ASSERT(dvcman);
-
-	HashTable_Lock(dvcman->channelsById);
-	DVCMAN_CHANNEL* channel = HashTable_GetItemValue(dvcman->channelsById, &channelId);
-	if (channel)
-	{
-		dvcman_channel_set_tunnel(channel, tunnelType);
-		WLog_Print(drdynvc->log, WLOG_DEBUG,
-		           "channel %" PRIu32 " (%s) moves to tunnel 0x%08" PRIx32, channelId,
-		           channel->channel_name, tunnelType);
-	}
-	HashTable_Unlock(dvcman->channelsById);
-}
-
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_send_soft_sync_response(drdynvcPlugin* drdynvc, const UINT32* tunnels,
-                                            UINT32 count)
-{
-	WINPR_ASSERT(drdynvc);
-	WINPR_ASSERT(tunnels || (count == 0));
-	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
-	WINPR_ASSERT(dvcman);
-
-	/* count is the number of tunnels we accept, never a value from the wire */
-	if (count > DRDYNVC_MAX_SOFT_SYNC_TUNNELS)
-		return ERROR_INVALID_PARAMETER;
-	wStream* s = StreamPool_Take(dvcman->pool, 6 + sizeof(UINT32) * count);
-	if (!s)
-		return CHANNEL_RC_NO_MEMORY;
-
-	/* [MS-RDPEDYC] 2.2.5.2 DYNVC_SOFT_SYNC_RESPONSE */
-	Stream_Write_UINT8(s, SOFT_SYNC_RESPONSE_PDU << 4);
-	Stream_Write_UINT8(s, 0); /* Pad */
-	Stream_Write_UINT32(s, count);
-	for (UINT32 x = 0; x < count; x++)
-		Stream_Write_UINT32(s, tunnels[x]);
-
-	/* always on the drdynvc static channel */
-	return drdynvc_send(drdynvc, s, nullptr);
-}
-
-/**
- * [MS-RDPEDYC] 2.2.5.1 DYNVC_SOFT_SYNC_REQUEST, positioned after the header byte.
- */
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s)
-{
-	WINPR_ASSERT(drdynvc);
-	WINPR_ASSERT(s);
-
-	/* the header byte was read already */
-	const size_t position = Stream_GetPosition(s);
-	if (position < 1)
-		return ERROR_INVALID_DATA;
-	const size_t start = position - 1;
-	if (!Stream_CheckAndLogRequiredLength(TAG, s, 9))
-		return ERROR_INVALID_DATA;
-
-	Stream_Seek_UINT8(s); /* Pad */
-	const UINT32 length = Stream_Get_UINT32(s);
-	const UINT16 flags = Stream_Get_UINT16(s);
-	const UINT16 numberOfTunnels = Stream_Get_UINT16(s);
-
-	/* Windows counts Length from the Length field on, the header byte and Pad are not in it. The
-	 * channel lists must fit in it, nothing after it belongs to them. */
-	const size_t total = Stream_Length(s);
-	if ((total < start) || (total - start < 2))
-		return ERROR_INVALID_DATA;
-	const size_t available = total - start - 2;
-	if ((length < 8) || (length > available))
-	{
-		WLog_Print(drdynvc->log, WLOG_ERROR,
-		           "Soft-Sync Request Length %" PRIu32 " with %" PRIuz " bytes present", length,
-		           available);
-		return ERROR_INVALID_DATA;
-	}
-	/* length <= available, so the request ends inside the stream */
-	if (!Stream_SetLength(s, total - (available - length)))
-		return ERROR_INVALID_DATA;
-
-	WLog_Print(drdynvc->log, WLOG_DEBUG,
-	           "Soft-Sync Request: flags 0x%04" PRIx16 ", %" PRIu16 " tunnel(s)", flags,
-	           numberOfTunnels);
-
-	/* [MS-RDPEDYC] 2.2.5.1: SOFT_SYNC_TCP_FLUSHED must be set. Without it the server has not
-	 * said its TCP data for these channels is out, so none of them moves: an empty response
-	 * keeps them all on TCP. */
-	if (!(flags & SOFT_SYNC_TCP_FLUSHED))
-	{
-		WLog_Print(drdynvc->log, WLOG_WARN,
-		           "Soft-Sync Request without SOFT_SYNC_TCP_FLUSHED, channels stay on TCP");
-		const UINT error = drdynvc_send_soft_sync_response(drdynvc, nullptr, 0);
-		if (error != CHANNEL_RC_OK)
-			return error;
-		drdynvc->softSyncDone = TRUE;
-		return drdynvc_tunnel_backlog_flush(drdynvc);
-	}
-
-	const size_t lists = Stream_GetPosition(s);
-
-	/* A tunnel that is still being set up gets its answer once it is up, or has failed. The
-	 * response must not name a tunnel before the Initiate Multitransport Response for it went
-	 * out ([MS-RDPEDYC] 3.2.5.3.2). */
-	if (flags & SOFT_SYNC_CHANNEL_LIST_PRESENT)
-	{
-		for (UINT16 x = 0; x < numberOfTunnels; x++)
-		{
-			if (!Stream_CheckAndLogRequiredLength(TAG, s, 6))
-				return ERROR_INVALID_DATA;
-			const UINT32 tunnelType = Stream_Get_UINT32(s);
-			const UINT16 count = Stream_Get_UINT16(s);
-			if (!Stream_CheckAndLogRequiredLengthOfSize(TAG, s, count, sizeof(UINT32)))
-				return ERROR_INVALID_DATA;
-			Stream_Seek(s, 4ull * count);
-
-			if (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, tunnelType) ==
-			    FREERDP_MULTITRANSPORT_TUNNEL_PENDING)
-			{
-				WLog_Print(drdynvc->log, WLOG_DEBUG,
-				           "tunnel 0x%08" PRIx32 " is not up yet, answering Soft-Sync later",
-				           tunnelType);
-				const size_t size = Stream_Length(s) - start;
-				Stream_Free(drdynvc->pendingSoftSync, TRUE);
-				drdynvc->pendingSoftSync = Stream_New(nullptr, size);
-				if (!drdynvc->pendingSoftSync)
-					return CHANNEL_RC_NO_MEMORY;
-				Stream_Write(drdynvc->pendingSoftSync, Stream_Buffer(s) + start, size);
-				Stream_SealLength(drdynvc->pendingSoftSync);
-				return CHANNEL_RC_OK;
-			}
-		}
-	}
-
-	UINT32 accepted[DRDYNVC_MAX_SOFT_SYNC_TUNNELS] = WINPR_C_ARRAY_INIT;
-	UINT32 acceptedCount = 0;
-	if (!Stream_SetPosition(s, lists))
-		return ERROR_INVALID_DATA;
-
-	if (flags & SOFT_SYNC_CHANNEL_LIST_PRESENT)
-	{
-		for (UINT16 x = 0; x < numberOfTunnels; x++)
-		{
-			const UINT32 tunnelType = Stream_Get_UINT32(s);
-			const UINT16 count = Stream_Get_UINT16(s);
-			const BOOL ready =
-			    freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, tunnelType) ==
-			    FREERDP_MULTITRANSPORT_TUNNEL_READY;
-
-			for (UINT16 y = 0; y < count; y++)
-			{
-				const UINT32 channelId = Stream_Get_UINT32(s);
-				if (ready)
-					dvcman_move_channel_to_tunnel(drdynvc, channelId, tunnelType);
-			}
-
-			if (ready && (acceptedCount < ARRAYSIZE(accepted)))
-			{
-				BOOL known = FALSE;
-				for (UINT32 z = 0; z < acceptedCount; z++)
-					known |= (accepted[z] == tunnelType);
-				if (!known)
-					accepted[acceptedCount++] = tunnelType;
-			}
-		}
-	}
-	else if (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, TUNNELTYPE_UDPFECR) ==
-	         FREERDP_MULTITRANSPORT_TUNNEL_READY)
-	{
-		accepted[acceptedCount++] = TUNNELTYPE_UDPFECR;
-	}
-
-	WLog_Print(drdynvc->log, WLOG_INFO,
-	           "Soft-Sync: %" PRIu32 " tunnel(s) will carry dynamic channel data", acceptedCount);
-
-	const UINT error = drdynvc_send_soft_sync_response(drdynvc, accepted, acceptedCount);
-	if (error != CHANNEL_RC_OK)
-		return error;
-
-	drdynvc->softSyncDone = TRUE;
-	return drdynvc_tunnel_backlog_flush(drdynvc);
-}
-
 /* A tunnel came up or went away: a deferred Soft-Sync Request can be answered now. */
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_tunnel_state_changed(drdynvcPlugin* drdynvc)
@@ -2426,11 +2136,135 @@ static UINT drdynvc_tunnel_state_changed(drdynvcPlugin* drdynvc)
 	}
 
 	/* without a tunnel there is nothing to wait for */
-	if (!drdynvc->softSyncDone &&
+	EnterCriticalSection(&drdynvc->softSyncLock);
+	const BOOL softSyncDone = drdynvc->softSyncDone;
+	LeaveCriticalSection(&drdynvc->softSyncLock);
+	if (!softSyncDone &&
 	    (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, TUNNELTYPE_UDPFECR) ==
 	     FREERDP_MULTITRANSPORT_TUNNEL_NONE))
 		return drdynvc_tunnel_backlog_flush(drdynvc);
 	return CHANNEL_RC_OK;
+}
+
+static UINT drdynvc_send_soft_sync_response(drdynvcPlugin* drdynvc, const UINT32* tunnelTypes,
+                                            size_t tunnelCount)
+{
+	DVCMAN* dvcman = drdynvc ? (DVCMAN*)drdynvc->channel_mgr : nullptr;
+	if (!dvcman || tunnelCount > 2)
+		return CHANNEL_RC_BAD_CHANNEL_HANDLE;
+	wStream* response = StreamPool_Take(dvcman->pool, 6 + tunnelCount * sizeof(UINT32));
+	if (!response)
+		return CHANNEL_RC_NO_MEMORY;
+	Stream_Write_UINT8(response, SOFT_SYNC_RESPONSE_PDU << 4);
+	Stream_Zero(response, 1);
+	Stream_Write_UINT32(response, WINPR_ASSERTING_INT_CAST(UINT32, tunnelCount));
+	for (size_t index = 0; index < tunnelCount; index++)
+		Stream_Write_UINT32(response, tunnelTypes[index]);
+
+	EnterCriticalSection(&drdynvc->softSyncLock);
+	drdynvc->softSyncResponse = response;
+	LeaveCriticalSection(&drdynvc->softSyncLock);
+
+	const size_t len = Stream_GetPosition(response);
+	WINPR_ASSERT(drdynvc->channelEntryPoints.pVirtualChannelWriteEx);
+	const UINT status = drdynvc->channelEntryPoints.pVirtualChannelWriteEx(
+	    drdynvc->InitHandle, drdynvc->OpenHandle, Stream_Buffer(response), (UINT32)len, response);
+	if (status != CHANNEL_RC_OK)
+	{
+		EnterCriticalSection(&drdynvc->softSyncLock);
+		if (drdynvc->softSyncResponse == response)
+			drdynvc->softSyncResponse = nullptr;
+		LeaveCriticalSection(&drdynvc->softSyncLock);
+		Stream_Release(response);
+		WLog_Print(drdynvc->log, WLOG_ERROR,
+		           "Soft-Sync response VirtualChannelWriteEx failed with %s [%08" PRIX32 "]",
+		           WTSErrorToString(status), status);
+	}
+	return status;
+}
+
+static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, UINT8 Sp, UINT8 cbChId,
+                                              wStream* s)
+{
+	WINPR_ASSERT(drdynvc);
+	if (Sp != 0 || cbChId != 0 || !Stream_CheckAndLogRequiredLength(TAG, s, 9))
+		return ERROR_INVALID_DATA;
+	/* MS-RDPEDYC Length starts at the Length field itself; it excludes the
+	 * command header and the one-byte Pad field that precedes it. */
+	const size_t declaredPayloadLength = Stream_GetRemainingLength(s) - 1;
+	Stream_Seek(s, 1);
+	UINT32 declaredLength = 0;
+	UINT16 flags = 0;
+	UINT16 tunnelCount = 0;
+	Stream_Read_UINT32(s, declaredLength);
+	Stream_Read_UINT16(s, flags);
+	Stream_Read_UINT16(s, tunnelCount);
+	if (declaredLength != declaredPayloadLength || (flags & SOFT_SYNC_TCP_FLUSHED) == 0 ||
+	    tunnelCount > 2 || ((flags & SOFT_SYNC_CHANNEL_LIST_PRESENT) == 0 && tunnelCount != 0))
+		return ERROR_INVALID_DATA;
+
+	UINT32 channelIds[2][1024] = { 0 };
+	MultitransportSoftSyncList lists[2] = WINPR_C_ARRAY_INIT;
+	UINT32 seenTunnelBits = 0;
+	for (UINT16 tunnelIndex = 0; tunnelIndex < tunnelCount; tunnelIndex++)
+	{
+		if (!Stream_CheckAndLogRequiredLength(TAG, s, 6))
+			return ERROR_INVALID_DATA;
+		UINT32 tunnelType = 0;
+		UINT16 channelCount = 0;
+		Stream_Read_UINT32(s, tunnelType);
+		Stream_Read_UINT16(s, channelCount);
+		const UINT32 tunnelBit = (tunnelType == TUNNELTYPE_UDPFECR)
+		                             ? 0x01u
+		                             : ((tunnelType == TUNNELTYPE_UDPFECL) ? 0x02u : 0u);
+		if (tunnelBit == 0 || (seenTunnelBits & tunnelBit) != 0 ||
+		    channelCount > ARRAYSIZE(channelIds[0]) ||
+		    !Stream_CheckAndLogRequiredLength(TAG, s, (size_t)channelCount * sizeof(UINT32)))
+			return ERROR_INVALID_DATA;
+		seenTunnelBits |= tunnelBit;
+		lists[tunnelIndex].tunnelType = tunnelType;
+		lists[tunnelIndex].channelIds = channelIds[tunnelIndex];
+		lists[tunnelIndex].channelCount = channelCount;
+		for (UINT16 idIndex = 0; idIndex < channelCount; idIndex++)
+		{
+			Stream_Read_UINT32(s, channelIds[tunnelIndex][idIndex]);
+			const UINT32 id = channelIds[tunnelIndex][idIndex];
+			for (UINT16 prevTunnel = 0; prevTunnel <= tunnelIndex; prevTunnel++)
+			{
+				const UINT16 limit =
+				    (prevTunnel == tunnelIndex) ? idIndex : (UINT16)lists[prevTunnel].channelCount;
+				for (UINT16 prevIdx = 0; prevIdx < limit; prevIdx++)
+				{
+					if (channelIds[prevTunnel][prevIdx] == id)
+						return ERROR_INVALID_DATA;
+				}
+			}
+			DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(drdynvc->channel_mgr, id, FALSE);
+			if (!channel)
+				return ERROR_INVALID_DATA;
+			const BOOL invalidStaticLossy =
+			    (channel->staticTunnel && tunnelType != TUNNELTYPE_UDPFECR);
+			dvcman_return_channel(drdynvc->channel_mgr, channel);
+			if (invalidStaticLossy)
+				return ERROR_INVALID_DATA;
+		}
+	}
+	if (Stream_GetRemainingLength(s) != 0)
+		return ERROR_INVALID_DATA;
+
+	rdpMultitransport* multi =
+	    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+	        ? drdynvc->rdpcontext->rdp->multitransport
+	        : nullptr;
+	UINT32 accepted[2] = { 0 };
+	size_t acceptedCount = 0;
+	if (!multitransport_prepare_soft_sync(multi, lists, tunnelCount, accepted,
+	                                      ARRAYSIZE(accepted), &acceptedCount))
+		return ERROR_INVALID_DATA;
+	const UINT status = drdynvc_send_soft_sync_response(drdynvc, accepted, acceptedCount);
+	if (status != CHANNEL_RC_OK)
+		multitransport_soft_sync_response_complete(multi, FALSE);
+	return status;
 }
 
 /**
@@ -2453,10 +2287,10 @@ static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 Thread
 	WLog_Print(drdynvc->log, WLOG_TRACE, "order_recv: Cmd=%s, Sp=%" PRIu8 " cbChId=%" PRIu8,
 	           drdynvc_get_packet_type(Cmd), Sp, cbChId);
 
-	/* Capabilities and Soft-Sync travel on the drdynvc static channel only, a tunnel carries the
-	 * channels themselves. Accepting a Soft-Sync Request from the tunnel would also let it run
-	 * while the tunnel backlog is being handed up. */
-	if ((tunnelType != 0) && ((Cmd == CAPABILITY_REQUEST_PDU) || (Cmd == SOFT_SYNC_REQUEST_PDU)))
+	/* Only listed DVC data PDUs travel on UDP tunnels; control, create, close, capabilities,
+	 * and Soft-Sync PDUs remain on TCP. */
+	if ((tunnelType != 0) && (Cmd != DATA_FIRST_PDU) && (Cmd != DATA_FIRST_COMPRESSED_PDU) &&
+	    (Cmd != DATA_PDU) && (Cmd != DATA_COMPRESSED_PDU))
 	{
 		WLog_Print(drdynvc->log, WLOG_ERROR, "%s on tunnel 0x%08" PRIx32 ", rejected",
 		           drdynvc_get_packet_type(Cmd), tunnelType);
@@ -2486,7 +2320,7 @@ static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 Thread
 			return drdynvc_process_close_request(drdynvc, Sp, cbChId, s, tunnelType);
 
 		case SOFT_SYNC_REQUEST_PDU:
-			return drdynvc_process_soft_sync_request(drdynvc, s);
+			return drdynvc_process_soft_sync_request(drdynvc, Sp, cbChId, s);
 
 		case SOFT_SYNC_RESPONSE_PDU:
 			WLog_Print(drdynvc->log, WLOG_ERROR,
@@ -2628,6 +2462,25 @@ static void VCAPITYPE drdynvc_virtual_channel_open_event_ex(LPVOID lpUserParam, 
 		case CHANNEL_EVENT_WRITE_COMPLETE:
 		{
 			wStream* s = (wStream*)pData;
+			BOOL isSoftSync = FALSE;
+			EnterCriticalSection(&drdynvc->softSyncLock);
+			if (s && s == drdynvc->softSyncResponse)
+			{
+				drdynvc->softSyncResponse = nullptr;
+				isSoftSync = TRUE;
+				if (event == CHANNEL_EVENT_WRITE_COMPLETE)
+					drdynvc->softSyncDone = TRUE;
+			}
+			LeaveCriticalSection(&drdynvc->softSyncLock);
+			if (isSoftSync)
+			{
+				rdpMultitransport* multi =
+				    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
+				        ? drdynvc->rdpcontext->rdp->multitransport
+				        : nullptr;
+				multitransport_soft_sync_response_complete(
+				    multi, event == CHANNEL_EVENT_WRITE_COMPLETE);
+			}
 			Stream_Release(s);
 		}
 		break;
@@ -2813,7 +2666,18 @@ static BOOL drdynvc_on_tunnel_state(void* custom, UINT32 tunnelType,
 static void drdynvc_soft_sync_reset(drdynvcPlugin* drdynvc)
 {
 	WINPR_ASSERT(drdynvc);
-	drdynvc->softSyncDone = FALSE;
+	if (drdynvc->softSyncLockInitialized)
+	{
+		EnterCriticalSection(&drdynvc->softSyncLock);
+		drdynvc->softSyncDone = FALSE;
+		drdynvc->softSyncResponse = nullptr;
+		LeaveCriticalSection(&drdynvc->softSyncLock);
+	}
+	else
+	{
+		drdynvc->softSyncDone = FALSE;
+		drdynvc->softSyncResponse = nullptr;
+	}
 	Stream_Free(drdynvc->pendingSoftSync, TRUE);
 	drdynvc->pendingSoftSync = nullptr;
 	drdynvc_tunnel_backlog_clear(drdynvc);
@@ -2937,11 +2801,11 @@ static UINT drdynvc_virtual_channel_event_connected(drdynvcPlugin* drdynvc, LPVO
 		const FreeRDP_MultitransportDvcCallbacks callbacks = {
 			.TunnelDataReceived = drdynvc_on_tunnel_data,
 			.TunnelStateChanged = drdynvc_on_tunnel_state,
-			.DataOnTunnelThread = drdynvc->async
+			.DataOnTunnelThread = FALSE
 		};
 		if (!freerdp_multitransport_set_dvc_callbacks(drdynvc->rdpcontext, &callbacks, drdynvc))
-			WLog_Print(drdynvc->log, WLOG_WARN,
-			           "multitransport tunnels unavailable, using the static channel only");
+			WLog_Print(drdynvc->log, WLOG_DEBUG,
+			           "multitransport context absent, using the static channel only");
 	}
 
 error:
@@ -3053,6 +2917,11 @@ static UINT drdynvc_virtual_channel_event_terminated(drdynvcPlugin* drdynvc)
 	{
 		dvcman_free(drdynvc, drdynvc->channel_mgr);
 		drdynvc->channel_mgr = nullptr;
+	}
+	if (drdynvc->softSyncLockInitialized)
+	{
+		DeleteCriticalSection(&drdynvc->softSyncLock);
+		drdynvc->softSyncLockInitialized = FALSE;
 	}
 	drdynvc->InitHandle = nullptr;
 	free(drdynvc->context);
@@ -3197,6 +3066,36 @@ static VOID VCAPITYPE drdynvc_virtual_channel_init_event_ex(LPVOID lpUserParam, 
  * Channel Client Interface
  */
 
+static UINT drdynvc_tunnel_static_channel(DrdynvcClientContext* context, const char* channelName,
+                                          const BYTE* data, UINT32 dataLength, BOOL* routed)
+{
+	if (routed)
+		*routed = FALSE;
+	if (!context || !context->handle || !channelName || !data || dataLength == 0 || !routed)
+		return ERROR_INVALID_PARAMETER;
+
+	drdynvcPlugin* drdynvc = (drdynvcPlugin*)context->handle;
+	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
+	if (!dvcman || !dvcman->staticTunnelsByName)
+		return CHANNEL_RC_OK;
+
+	HashTable_Lock(dvcman->staticTunnelsByName);
+	DVCMAN_CHANNEL* channel =
+	    (DVCMAN_CHANNEL*)HashTable_GetItemValue(dvcman->staticTunnelsByName, channelName);
+	if (channel && channel->state == DVC_CHANNEL_RUNNING)
+		InterlockedIncrement(&channel->refCounter);
+	else
+		channel = nullptr;
+	HashTable_Unlock(dvcman->staticTunnelsByName);
+	if (!channel)
+		return CHANNEL_RC_OK;
+
+	*routed = TRUE;
+	const UINT status = channel->iface.Write(&channel->iface, dataLength, data, nullptr);
+	dvcman_channel_release(channel);
+	return status;
+}
+
 WINPR_ATTR_NODISCARD
 static int drdynvc_get_version(DrdynvcClientContext* context)
 {
@@ -3230,6 +3129,12 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_E
 	(void)sprintf_s(drdynvc->channelDef.name, ARRAYSIZE(drdynvc->channelDef.name),
 	                DRDYNVC_SVC_CHANNEL_NAME);
 	drdynvc->state = DRDYNVC_STATE_INITIAL;
+	if (!InitializeCriticalSectionEx(&drdynvc->softSyncLock, 0, 0))
+	{
+		free(drdynvc);
+		return FALSE;
+	}
+	drdynvc->softSyncLockInitialized = TRUE;
 	pEntryPointsEx = (CHANNEL_ENTRY_POINTS_FREERDP_EX*)pEntryPoints;
 
 	if ((pEntryPointsEx->cbSize >= sizeof(CHANNEL_ENTRY_POINTS_FREERDP_EX)) &&
@@ -3239,7 +3144,8 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_E
 
 		if (!context)
 		{
-			WLog_Print(drdynvc->log, WLOG_ERROR, "calloc failed!");
+			WLog_ERR(TAG, "calloc failed!");
+			DeleteCriticalSection(&drdynvc->softSyncLock);
 			free(drdynvc);
 			return FALSE;
 		}
@@ -3249,6 +3155,7 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_E
 		drdynvc->context = context;
 		context->GetVersion = drdynvc_get_version;
 		context->GetChannelStats = drdynvc_get_channel_stats;
+		context->TunnelStaticChannel = drdynvc_tunnel_static_channel;
 		drdynvc->rdpcontext = pEntryPointsEx->context;
 		if (!freerdp_settings_get_bool(drdynvc->rdpcontext->settings,
 		                               FreeRDP_TransportDumpReplay) &&
@@ -3272,6 +3179,7 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_E
 	{
 		WLog_Print(drdynvc->log, WLOG_ERROR, "pVirtualChannelInit failed with %s [%08" PRIX32 "]",
 		           WTSErrorToString(rc), rc);
+		DeleteCriticalSection(&drdynvc->softSyncLock);
 		free(drdynvc->context);
 		free(drdynvc);
 		return FALSE;

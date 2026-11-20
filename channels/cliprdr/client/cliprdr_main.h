@@ -47,6 +47,8 @@ typedef struct
 	BOOL fileClipNoFilePaths;
 	BOOL canLockClipData;
 	BOOL hasHugeFileSupport;
+	BOOL droppingOversizedPdu;
+	UINT16 droppingOversizedMsgType;
 } cliprdrPlugin;
 
 WINPR_ATTR_NODISCARD

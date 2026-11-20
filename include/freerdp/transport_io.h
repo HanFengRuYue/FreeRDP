@@ -23,6 +23,7 @@
 #define FREERDP_TRANSPORT_IO_H
 
 #include <winpr/stream.h>
+#include <winpr/winsock.h>
 
 #include <freerdp/api.h>
 #include <freerdp/types.h>
@@ -63,6 +64,16 @@ extern "C"
 	typedef HANDLE (*pTransportLayerGetEvent)(void* userContext);
 
 	/**
+	 * @brief Borrow the connected socket owned by this transport layer.
+	 *
+	 * A successful callback stores a valid socket in @p socket. On failure it stores
+	 * @c INVALID_SOCKET. The returned handle is non-owning and is valid only until the layer
+	 * starts closing. Callers must use it immediately on the transport owner thread and must not
+	 * close it, change its options or blocking mode, or cache it.
+	 */
+	typedef BOOL (*pTransportLayerGetSocket)(void* userContext, SOCKET* socket);
+
+	/**
 	 * @since version 3.9.0
 	 */
 	typedef struct
@@ -73,7 +84,8 @@ extern "C"
 		ALIGN64 pTransportLayerFkt Close;
 		WINPR_ATTR_NODISCARD ALIGN64 pTransportLayerWait Wait;
 		WINPR_ATTR_NODISCARD ALIGN64 pTransportLayerGetEvent GetEvent;
-		UINT64 reserved[64 - 6]; /* Reserve some space for ABI compatibility */
+		WINPR_ATTR_NODISCARD ALIGN64 pTransportLayerGetSocket GetSocket;
+		UINT64 reserved[64 - 7]; /* Reserve some space for ABI compatibility */
 	} rdpTransportLayer;
 
 	typedef int (*pTCPConnect)(rdpContext* context, rdpSettings* settings, const char* hostname,

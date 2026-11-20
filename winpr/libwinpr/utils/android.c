@@ -51,27 +51,36 @@ WINPR_API void JNICALL JNI_OnUnload(JavaVM* vm, void* reserved)
 
 jboolean winpr_jni_attach_thread(JNIEnv** env)
 {
-	WINPR_ASSERT(jniVm);
+	if (!env)
+		return JNI_FALSE;
+	*env = nullptr;
+	if (!jniVm)
+		return JNI_FALSE;
 
-	if ((*jniVm)->GetEnv(jniVm, (void**)env, JNI_VERSION_1_4) != JNI_OK)
+	const jint getEnvStatus = (*jniVm)->GetEnv(jniVm, (void**)env, JNI_VERSION_1_6);
+	if (getEnvStatus == JNI_OK)
+		return JNI_FALSE;
+	if (getEnvStatus != JNI_EDETACHED)
 	{
-		WLog_INFO(TAG, "android_java_callback: attaching current thread");
-		(*jniVm)->AttachCurrentThread(jniVm, env, nullptr);
-
-		if ((*jniVm)->GetEnv(jniVm, (void**)env, JNI_VERSION_1_4) != JNI_OK)
-		{
-			WLog_ERR(TAG, "android_java_callback: failed to obtain current JNI environment");
-		}
-
-		return JNI_TRUE;
+		WLog_ERR(TAG, "winpr_jni_attach_thread: GetEnv failed with %d", getEnvStatus);
+		*env = nullptr;
+		return JNI_FALSE;
 	}
 
-	return JNI_FALSE;
+	WLog_DBG(TAG, "winpr_jni_attach_thread: attaching current thread");
+	if ((*jniVm)->AttachCurrentThread(jniVm, env, nullptr) != JNI_OK || !*env)
+	{
+		WLog_ERR(TAG, "winpr_jni_attach_thread: failed to attach current thread");
+		*env = nullptr;
+		return JNI_FALSE;
+	}
+
+	return JNI_TRUE;
 }
 
-/* attach current thread to JVM */
+/* detach current thread from JVM */
 void winpr_jni_detach_thread(void)
 {
-	WINPR_ASSERT(jniVm);
-	(*jniVm)->DetachCurrentThread(jniVm);
+	if (jniVm)
+		(*jniVm)->DetachCurrentThread(jniVm);
 }

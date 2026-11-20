@@ -1887,10 +1887,12 @@ static UINT rdpdr_process_receive(rdpdrPlugin* rdpdr, wStream* s)
 					{
 						/* Windows re-announces the channel after logon and may send
 						 * USER_LOGGEDON before the new SERVER_CAPABILITY arrives.
-						 * Not fatal: skip the device announce here, tryAdvance()
-						 * sends it once the capability exchange completes. */
+						 * Record userLoggedOn before returning so tryAdvance() announces
+						 * filesystem drives once the capability exchange completes. */
+						rdpdr->userLoggedOn = TRUE;
 						WLog_Print(rdpdr->log, WLOG_WARN,
-						           "%s in state %s, ignoring. [serverCaps=%d, clientId=%d]",
+						           "%s in state %s, deferring device announce. "
+						           "[serverCaps=%d, clientId=%d]",
 						           rdpdr_packetid_string(packetId), rdpdr_state_str(rdpdr->state),
 						           rdpdr->haveServerCaps, rdpdr->haveClientId);
 						error = CHANNEL_RC_OK;

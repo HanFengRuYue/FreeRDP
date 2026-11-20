@@ -651,10 +651,7 @@ BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdat
 	WINPR_ASSERT(instance->context->rdp);
 
 	rdpMcs* mcs = instance->context->rdp->mcs;
-	WINPR_ASSERT(mcs);
-
 	rdpChannels* channels = instance->context->channels;
-	WINPR_ASSERT(channels);
 
 	if (!channels || !mcs)
 	{
@@ -879,12 +876,23 @@ static BOOL freerdp_channels_process_message(freerdp* instance, wMessage* messag
 				goto fail;
 			const uint64_t frags = (1ull * item->DataLength + VCChunkSize - 1ull) / VCChunkSize;
 			pChannelOpenData->stats.fragmentsOut += frags;
-			ret = instance->SendChannelData(instance, channel->ChannelId, item->Data,
-			                                item->DataLength);
+			BOOL tunneled = FALSE;
+			DrdynvcClientContext* drdynvc = instance->context->channels->drdynvc;
+			if (drdynvc && drdynvc->TunnelStaticChannel &&
+			    strncmp(channel->Name, DRDYNVC_SVC_CHANNEL_NAME, CHANNEL_NAME_LEN) != 0)
+			{
+				const UINT status = drdynvc->TunnelStaticChannel(
+				    drdynvc, channel->Name, (const BYTE*)item->Data, item->DataLength, &tunneled);
+				ret = status == CHANNEL_RC_OK;
+			}
+			if (!tunneled && ret)
+				ret = instance->SendChannelData(instance, channel->ChannelId, item->Data,
+				                                item->DataLength);
 		}
 	}
 
-	if (!freerdp_channels_process_message_free(message, CHANNEL_EVENT_WRITE_COMPLETE))
+	if (!freerdp_channels_process_message_free(
+	        message, ret ? CHANNEL_EVENT_WRITE_COMPLETE : CHANNEL_EVENT_WRITE_CANCELLED))
 		goto fail;
 
 	rc = ret;
