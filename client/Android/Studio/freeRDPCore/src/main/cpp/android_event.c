@@ -78,9 +78,10 @@ static size_t android_event_queue_index(const ANDROID_EVENT_QUEUE* queue, size_t
 	return (queue->head + logical) % queue->capacity;
 }
 
-static ANDROID_EVENT* android_event_queue_at(const ANDROID_EVENT_QUEUE* queue, size_t logical)
+static const ANDROID_EVENT_SLOT* android_event_queue_at(const ANDROID_EVENT_QUEUE* queue,
+                                                        size_t logical)
 {
-	return queue->events[android_event_queue_index(queue, logical)];
+	return &queue->events[android_event_queue_index(queue, logical)];
 }
 
 static BOOL android_events_can_replace(const ANDROID_EVENT* queued, const ANDROID_EVENT* incoming)
@@ -140,7 +141,7 @@ static void android_event_queue_remove(ANDROID_EVENT_QUEUE* queue, size_t logica
 	WINPR_ASSERT(logical < queue->count);
 
 	const size_t removed = android_event_queue_index(queue, logical);
-	android_event_free(queue->events[removed]);
+	android_event_slot_clear(&queue->events[removed]);
 	for (size_t pos = logical; pos + 1 < queue->count; pos++)
 	{
 		const size_t dst = android_event_queue_index(queue, pos);
@@ -149,10 +150,10 @@ static void android_event_queue_remove(ANDROID_EVENT_QUEUE* queue, size_t logica
 	}
 	queue->count--;
 	queue->tail = (queue->head + queue->count) % queue->capacity;
-	queue->events[queue->tail] = nullptr;
+	ZeroMemory(&queue->events[queue->tail], sizeof(queue->events[queue->tail]));
 }
 
-BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
+BOOL android_push_event(freerdp* inst, const ANDROID_EVENT_SLOT* event)
 {
 	if (!inst || !inst->context || !event)
 		return FALSE;
@@ -164,7 +165,7 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 
 	BOOL rc = FALSE;
 	EnterCriticalSection(&queue->lock);
-	if (queue->shuttingDown)
+	if (queue->shuttingDown || !queue->events)
 		goto out;
 
 	/* Consecutive high-rate updates are losslessly represented by their newest value. Never
@@ -173,11 +174,11 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 	if (queue->count > 0)
 	{
 		const size_t lastIndex = android_event_queue_index(queue, queue->count - 1);
-		ANDROID_EVENT* last = queue->events[lastIndex];
-		if (android_events_can_replace(last, event))
+		ANDROID_EVENT_SLOT* last = &queue->events[lastIndex];
+		if (android_events_can_replace(&last->base, &event->base))
 		{
-			queue->events[lastIndex] = event;
-			android_event_free(last);
+			android_event_slot_clear(last);
+			*last = *event;
 			rc = TRUE;
 			goto signal;
 		}
@@ -186,18 +187,17 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 	/* Only a consecutive duplicate release carries no additional state. Searching the whole queue
 	 * is incorrect: RELEASE(A), DOWN(A), RELEASE(A) is a valid second key press, and dropping the
 	 * final release would leave the remote key held. */
-	if (android_event_is_release(event) && queue->count > 0)
+	if (android_event_is_release(&event->base) && queue->count > 0)
 	{
-		ANDROID_EVENT* last = android_event_queue_at(queue, queue->count - 1);
-		if (android_events_are_duplicate_releases(last, event))
+		const ANDROID_EVENT_SLOT* last = android_event_queue_at(queue, queue->count - 1);
+		if (android_events_are_duplicate_releases(&last->base, &event->base))
 		{
-			android_event_free(event);
 			rc = TRUE;
 			goto signal;
 		}
 	}
 
-	const BOOL protectedEvent = android_event_is_release(event);
+	const BOOL protectedEvent = android_event_is_release(&event->base);
 	const size_t normalLimit = queue->capacity - ANDROID_EVENT_CONTROL_RESERVE;
 	if (!protectedEvent && queue->count >= normalLimit)
 		goto out;
@@ -210,7 +210,7 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 		size_t victim = SIZE_MAX;
 		for (size_t pos = 0; pos < queue->count; pos++)
 		{
-			if (android_event_is_coalescible(android_event_queue_at(queue, pos)))
+			if (android_event_is_coalescible(&android_event_queue_at(queue, pos)->base))
 			{
 				victim = pos;
 				break;
@@ -220,7 +220,7 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 		{
 			for (size_t pos = 0; pos < queue->count; pos++)
 			{
-				if (!android_event_is_release(android_event_queue_at(queue, pos)))
+				if (!android_event_is_release(&android_event_queue_at(queue, pos)->base))
 				{
 					victim = pos;
 					break;
@@ -232,17 +232,26 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 		android_event_queue_remove(queue, victim);
 	}
 
-	queue->events[queue->tail] = event;
+	queue->events[queue->tail] = *event;
 	queue->tail = (queue->tail + 1) % queue->capacity;
 	queue->count++;
 	rc = TRUE;
 
 signal:
-	if (!SetEvent(queue->isSet))
+	/* Signal the manual-reset event only on empty -> non-empty transitions (or to retry a
+	 * prior SetEvent failure). ResetEvent only runs under queue->lock when count reaches 0. */
+	if (!queue->signaled && queue->count > 0)
 	{
-		/* The event remains queued: a transient signal failure must not silently discard a key-up.
-		 * The FreeRDP loop will either observe the manual-reset event or teardown the queue. */
-		WLog_WARN(TAG, "failed to signal Android input queue");
+		if (SetEvent(queue->isSet))
+		{
+			queue->signaled = TRUE;
+		}
+		else
+		{
+			/* The event remains queued: a transient signal failure must not silently discard a
+			 * key-up. The FreeRDP loop will either observe the manual-reset event or teardown. */
+			WLog_WARN(TAG, "failed to signal Android input queue");
+		}
 	}
 out:
 	LeaveCriticalSection(&queue->lock);
@@ -250,25 +259,33 @@ out:
 }
 
 WINPR_ATTR_NODISCARD
-static ANDROID_EVENT* android_pop_event(ANDROID_EVENT_QUEUE* queue)
+static BOOL android_pop_event(ANDROID_EVENT_QUEUE* queue, ANDROID_EVENT_SLOT* out)
 {
-	ANDROID_EVENT* event = nullptr;
+	WINPR_ASSERT(queue);
+	WINPR_ASSERT(out);
+
+	BOOL hasEvent = FALSE;
 	EnterCriticalSection(&queue->lock);
-	if (queue->count > 0)
+	if (queue->count > 0 && queue->events)
 	{
-		event = queue->events[queue->head];
-		queue->events[queue->head] = nullptr;
+		*out = queue->events[queue->head];
+		ZeroMemory(&queue->events[queue->head], sizeof(queue->events[queue->head]));
 		queue->head = (queue->head + 1) % queue->capacity;
 		queue->count--;
+		hasEvent = TRUE;
 		if (queue->count == 0)
 		{
 			queue->head = 0;
 			queue->tail = 0;
-			(void)ResetEvent(queue->isSet);
+			if (queue->signaled)
+			{
+				(void)ResetEvent(queue->isSet);
+				queue->signaled = FALSE;
+			}
 		}
 	}
 	LeaveCriticalSection(&queue->lock);
-	return event;
+	return hasEvent;
 }
 
 WINPR_ATTR_NODISCARD
@@ -282,17 +299,17 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 	context = inst->context;
 	WINPR_ASSERT(context);
 
-	ANDROID_EVENT* event = nullptr;
-	while ((event = android_pop_event(queue)) != nullptr)
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	while (android_pop_event(queue, &slot))
 	{
 		BOOL rc = FALSE;
 		androidContext* afc = (androidContext*)context;
 
-		switch (event->type)
+		switch (slot.type)
 		{
 			case EVENT_TYPE_KEY:
 			{
-				ANDROID_EVENT_KEY* key_event = (ANDROID_EVENT_KEY*)event;
+				const ANDROID_EVENT_KEY* key_event = &slot.key;
 
 				if (!freerdp_input_send_keyboard_event(context->input, key_event->flags,
 				                                       key_event->scancode))
@@ -305,7 +322,7 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 
 			case EVENT_TYPE_KEY_UNICODE:
 			{
-				ANDROID_EVENT_KEY* key_event = (ANDROID_EVENT_KEY*)event;
+				const ANDROID_EVENT_KEY* key_event = &slot.key;
 
 				if (!freerdp_input_send_unicode_keyboard_event(context->input, key_event->flags,
 				                                               key_event->scancode))
@@ -317,21 +334,9 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 			}
 			break;
 
-			case EVENT_TYPE_KEY_AS_UNICODE:
-			{
-				ANDROID_EVENT_KEY_AS_UNICODE* key_event = (ANDROID_EVENT_KEY_AS_UNICODE*)event;
-
-				/* The Java side still sends key combinations as virtual keys, so for now no Ctrl,
-				 * Alt or Win is in the mask here. */
-				rc = freerdp_client_send_key_as_unicode(&afc->common, key_event->flags,
-				                                        key_event->str, key_event->scancode,
-				                                        key_event->modmask);
-			}
-			break;
-
 			case EVENT_TYPE_CURSOR:
 			{
-				ANDROID_EVENT_CURSOR* cursor_event = (ANDROID_EVENT_CURSOR*)event;
+				const ANDROID_EVENT_CURSOR* cursor_event = &slot.cursor;
 
 				if (!freerdp_input_send_mouse_event(context->input, cursor_event->flags,
 				                                    cursor_event->x, cursor_event->y))
@@ -344,7 +349,7 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 
 			case EVENT_TYPE_TOUCH:
 			{
-				ANDROID_EVENT_TOUCH* touch_event = (ANDROID_EVENT_TOUCH*)event;
+				const ANDROID_EVENT_TOUCH* touch_event = &slot.touch;
 				RdpeiClientContext* rdpei = afc->rdpei;
 
 				if (rdpei)
@@ -384,7 +389,7 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 
 			case EVENT_TYPE_CLIPBOARD:
 			{
-				ANDROID_EVENT_CLIPBOARD* clipboard_event = (ANDROID_EVENT_CLIPBOARD*)event;
+				const ANDROID_EVENT_CLIPBOARD* clipboard_event = &slot.clipboard;
 				const char* mimeType = clipboard_event->mimeType;
 				if (!afc->clipboard || !mimeType)
 				{
@@ -405,10 +410,9 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 					ClipboardEmpty(afc->clipboard);
 
 				/* Clipboard push must be NON-FATAL: the cliprdr channel may not be up yet, or the
-					 * server may have declined clipboard redirection (afc->cliprdr == NULL). Log and
-					 * keep the session instead of returning FALSE and breaking the main loop, exactly
-					 * like the TOUCH/KEY cases (field bug: 手机端复制后连接几秒内断开, same fatal-on-
-					 * failure class as the old unicode-key disconnect). */
+				 * server may have declined clipboard redirection (afc->cliprdr == NULL). Log and
+				 * keep the session instead of returning FALSE and breaking the main loop, exactly
+				 * like the TOUCH/KEY cases. */
 				if (afc->cliprdr &&
 				    android_cliprdr_send_client_format_list(afc->cliprdr) != CHANNEL_RC_OK)
 					WLog_WARN(TAG, "cliprdr format-list send failed (non-fatal, keeping session)");
@@ -418,8 +422,7 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 
 			case EVENT_TYPE_MONITOR_LAYOUT:
 			{
-				const ANDROID_EVENT_MONITOR_LAYOUT* layout =
-				    (const ANDROID_EVENT_MONITOR_LAYOUT*)event;
+				const ANDROID_EVENT_MONITOR_LAYOUT* layout = &slot.monitor_layout;
 				if (!android_disp_send_monitor_layout(afc, layout->width, layout->height))
 					WLog_WARN(TAG, "monitor-layout event could not be sent (non-fatal)");
 
@@ -434,7 +437,7 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 				break;
 		}
 
-		android_event_free(event);
+		android_event_slot_clear(&slot);
 
 		if (!rc)
 			return FALSE;
@@ -479,200 +482,113 @@ BOOL android_check_handle(freerdp* inst)
 	return TRUE;
 }
 
-ANDROID_EVENT_KEY* android_event_key_new(int flags, UINT16 scancode)
+ANDROID_EVENT_SLOT android_event_key_new(int flags, UINT16 scancode)
 {
-	ANDROID_EVENT_KEY* event = (ANDROID_EVENT_KEY*)calloc(1, sizeof(ANDROID_EVENT_KEY));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_KEY;
-	event->flags = flags;
-	event->scancode = scancode;
-	return event;
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.key.type = EVENT_TYPE_KEY;
+	slot.key.flags = flags;
+	slot.key.scancode = scancode;
+	return slot;
 }
 
-static void android_event_key_free(ANDROID_EVENT_KEY* event)
+ANDROID_EVENT_SLOT android_event_unicodekey_new(UINT16 flags, UINT16 key)
 {
-	free(event);
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.key.type = EVENT_TYPE_KEY_UNICODE;
+	slot.key.flags = flags;
+	slot.key.scancode = key;
+	return slot;
 }
 
-ANDROID_EVENT_KEY* android_event_unicodekey_new(UINT16 flags, UINT16 key)
+ANDROID_EVENT_SLOT android_event_cursor_new(UINT16 flags, UINT16 x, UINT16 y)
 {
-	ANDROID_EVENT_KEY* event;
-	event = (ANDROID_EVENT_KEY*)calloc(1, sizeof(ANDROID_EVENT_KEY));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_KEY_UNICODE;
-	event->flags = flags;
-	event->scancode = key;
-	return event;
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.cursor.type = EVENT_TYPE_CURSOR;
+	slot.cursor.x = x;
+	slot.cursor.y = y;
+	slot.cursor.flags = flags;
+	return slot;
 }
 
-static void android_event_unicodekey_free(ANDROID_EVENT_KEY* event)
+ANDROID_EVENT_SLOT android_event_touch_new(int contactId, int x, int y, int action)
 {
-	free(event);
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.touch.type = EVENT_TYPE_TOUCH;
+	slot.touch.contactId = contactId;
+	slot.touch.x = x;
+	slot.touch.y = y;
+	slot.touch.action = action;
+	return slot;
 }
 
-ANDROID_EVENT_KEY_AS_UNICODE* android_event_key_as_unicode_new(UINT16 flags, UINT32 scancode,
-                                                               const WCHAR* wstr, size_t wlen,
-                                                               UINT32 modmask)
+ANDROID_EVENT_SLOT android_event_monitor_layout_new(UINT32 width, UINT32 height)
 {
-	ANDROID_EVENT_KEY_AS_UNICODE* event =
-	    (ANDROID_EVENT_KEY_AS_UNICODE*)calloc(1, sizeof(ANDROID_EVENT_KEY_AS_UNICODE));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_KEY_AS_UNICODE;
-	event->flags = flags;
-	event->scancode = scancode;
-	event->modmask = modmask;
-
-	/* One character, at most a surrogate pair, fits str. Anything else leaves it empty, which
-	 * tells freerdp_client_send_key_as_unicode to send the scancode. */
-	if (wstr && (wlen > 0) && (wlen <= 2) &&
-	    (ConvertWCharNToUtf8(wstr, wlen, event->str, ARRAYSIZE(event->str)) < 0))
-		memset(event->str, 0, sizeof(event->str));
-	return event;
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.monitor_layout.type = EVENT_TYPE_MONITOR_LAYOUT;
+	slot.monitor_layout.width = width;
+	slot.monitor_layout.height = height;
+	return slot;
 }
 
-static void android_event_key_as_unicode_free(ANDROID_EVENT_KEY_AS_UNICODE* event)
+ANDROID_EVENT_SLOT android_event_disconnect_new(void)
 {
-	free(event);
+	ANDROID_EVENT_SLOT slot = WINPR_C_ARRAY_INIT;
+	slot.base.type = EVENT_TYPE_DISCONNECT;
+	return slot;
 }
 
-ANDROID_EVENT_CURSOR* android_event_cursor_new(UINT16 flags, UINT16 x, UINT16 y)
+BOOL android_event_clipboard_init(ANDROID_EVENT_SLOT* slot, const void* data, size_t data_length,
+                                  const char* mimeType)
 {
-	ANDROID_EVENT_CURSOR* event;
-	event = (ANDROID_EVENT_CURSOR*)calloc(1, sizeof(ANDROID_EVENT_CURSOR));
+	if (!slot || !mimeType || strnlen(mimeType, 65) > 64)
+		return FALSE;
 
-	if (!event)
-		return nullptr;
+	ZeroMemory(slot, sizeof(*slot));
 
-	event->type = EVENT_TYPE_CURSOR;
-	event->x = x;
-	event->y = y;
-	event->flags = flags;
-	return event;
-}
-
-static void android_event_cursor_free(ANDROID_EVENT_CURSOR* event)
-{
-	free(event);
-}
-
-ANDROID_EVENT_TOUCH* android_event_touch_new(int contactId, int x, int y, int action)
-{
-	ANDROID_EVENT_TOUCH* event = (ANDROID_EVENT_TOUCH*)calloc(1, sizeof(ANDROID_EVENT_TOUCH));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_TOUCH;
-	event->contactId = contactId;
-	event->x = x;
-	event->y = y;
-	event->action = action;
-	return event;
-}
-
-static void android_event_touch_free(ANDROID_EVENT_TOUCH* event)
-{
-	free(event);
-}
-
-ANDROID_EVENT_MONITOR_LAYOUT* android_event_monitor_layout_new(UINT32 width, UINT32 height)
-{
-	ANDROID_EVENT_MONITOR_LAYOUT* event =
-	    (ANDROID_EVENT_MONITOR_LAYOUT*)calloc(1, sizeof(ANDROID_EVENT_MONITOR_LAYOUT));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_MONITOR_LAYOUT;
-	event->width = width;
-	event->height = height;
-	return event;
-}
-
-static void android_event_monitor_layout_free(ANDROID_EVENT_MONITOR_LAYOUT* event)
-{
-	free(event);
-}
-
-ANDROID_EVENT* android_event_disconnect_new(void)
-{
-	ANDROID_EVENT* event;
-	event = (ANDROID_EVENT*)calloc(1, sizeof(ANDROID_EVENT));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_DISCONNECT;
-	return event;
-}
-
-static void android_event_disconnect_free(ANDROID_EVENT* event)
-{
-	free(event);
-}
-
-ANDROID_EVENT_CLIPBOARD* android_event_clipboard_new(const void* data, size_t data_length,
-                                                     const char* mimeType)
-{
-	if (!mimeType || strnlen(mimeType, 65) > 64)
-		return nullptr;
 	const BOOL isText =
 	    strcmp(mimeType, "text/plain") == 0 || strcmp(mimeType, "text/plain;charset=utf-8") == 0;
 	if ((data_length > 0 && !data) || data_length > ANDROID_CLIPBOARD_MAX_BYTES ||
 	    (isText && data_length == ANDROID_CLIPBOARD_MAX_BYTES))
-		return nullptr;
+		return FALSE;
 
-	ANDROID_EVENT_CLIPBOARD* event =
-	    (ANDROID_EVENT_CLIPBOARD*)calloc(1, sizeof(ANDROID_EVENT_CLIPBOARD));
-
-	if (!event)
-		return nullptr;
-
-	event->type = EVENT_TYPE_CLIPBOARD;
-	event->mimeType = mimeType ? _strdup(mimeType) : nullptr;
-
-	if (mimeType && !event->mimeType)
+	slot->clipboard.type = EVENT_TYPE_CLIPBOARD;
+	slot->clipboard.mimeType = _strdup(mimeType);
+	if (!slot->clipboard.mimeType)
 	{
-		free(event);
-		return nullptr;
+		ZeroMemory(slot, sizeof(*slot));
+		return FALSE;
 	}
 
 	if (data && data_length > 0)
 	{
-		/* Text data needs a null terminator; image data is stored as-is. */
-		event->data = isText ? calloc(data_length + 1, sizeof(char)) : malloc(data_length);
-
-		if (!event->data)
+		/* Text data needs a null terminator; binary data is stored as-is. */
+		slot->clipboard.data =
+		    isText ? calloc(data_length + 1, sizeof(char)) : malloc(data_length);
+		if (!slot->clipboard.data)
 		{
-			free(event->mimeType);
-			free(event);
-			return nullptr;
+			free(slot->clipboard.mimeType);
+			ZeroMemory(slot, sizeof(*slot));
+			return FALSE;
 		}
 
-		memcpy(event->data, data, data_length);
-		event->data_length = (UINT32)(isText ? data_length + 1 : data_length);
+		memcpy(slot->clipboard.data, data, data_length);
+		slot->clipboard.data_length = (UINT32)(isText ? data_length + 1 : data_length);
 	}
 
-	return event;
+	return TRUE;
 }
 
-static void android_event_clipboard_free(ANDROID_EVENT_CLIPBOARD* event)
+void android_event_slot_clear(ANDROID_EVENT_SLOT* slot)
 {
-	if (event)
+	if (!slot)
+		return;
+
+	if (slot->type == EVENT_TYPE_CLIPBOARD)
 	{
-		free(event->data);
-		free(event->mimeType);
-		free(event);
+		free(slot->clipboard.data);
+		free(slot->clipboard.mimeType);
 	}
+	ZeroMemory(slot, sizeof(*slot));
 }
 
 BOOL android_event_queue_init(freerdp* inst)
@@ -691,6 +607,7 @@ BOOL android_event_queue_init(freerdp* inst)
 	queue->count = 0;
 	queue->head = 0;
 	queue->tail = 0;
+	queue->signaled = FALSE;
 	InitializeCriticalSection(&queue->lock);
 	queue->lockInitialized = TRUE;
 	queue->isSet = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -702,7 +619,7 @@ BOOL android_event_queue_init(freerdp* inst)
 		return FALSE;
 	}
 
-	queue->events = (ANDROID_EVENT**)calloc(queue->capacity, sizeof(ANDROID_EVENT*));
+	queue->events = (ANDROID_EVENT_SLOT*)calloc(queue->capacity, sizeof(ANDROID_EVENT_SLOT));
 
 	if (!queue->events)
 	{
@@ -731,7 +648,7 @@ void android_event_queue_uninit(freerdp* inst)
 
 	if (queue)
 	{
-		ANDROID_EVENT** events = nullptr;
+		ANDROID_EVENT_SLOT* events = nullptr;
 		size_t count = 0;
 		size_t capacity = 0;
 		size_t head = 0;
@@ -746,10 +663,14 @@ void android_event_queue_uninit(freerdp* inst)
 		queue->count = 0;
 		queue->head = 0;
 		queue->tail = 0;
+		queue->signaled = FALSE;
 		LeaveCriticalSection(&queue->lock);
 
-		for (size_t x = 0; x < count; x++)
-			android_event_free(events[(head + x) % capacity]);
+		if (events && capacity > 0)
+		{
+			for (size_t x = 0; x < count; x++)
+				android_event_slot_clear(&events[(head + x) % capacity]);
+		}
 		free(events);
 
 		if (queue->isSet)
@@ -762,49 +683,5 @@ void android_event_queue_uninit(freerdp* inst)
 		if (queue->lockInitialized)
 			DeleteCriticalSection(&queue->lock);
 		free(queue);
-	}
-}
-
-void android_event_free(ANDROID_EVENT* event)
-{
-	if (!event)
-		return;
-
-	switch (event->type)
-	{
-		case EVENT_TYPE_KEY:
-			android_event_key_free((ANDROID_EVENT_KEY*)event);
-			break;
-
-		case EVENT_TYPE_KEY_UNICODE:
-			android_event_unicodekey_free((ANDROID_EVENT_KEY*)event);
-			break;
-
-		case EVENT_TYPE_KEY_AS_UNICODE:
-			android_event_key_as_unicode_free((ANDROID_EVENT_KEY_AS_UNICODE*)event);
-			break;
-
-		case EVENT_TYPE_CURSOR:
-			android_event_cursor_free((ANDROID_EVENT_CURSOR*)event);
-			break;
-
-		case EVENT_TYPE_TOUCH:
-			android_event_touch_free((ANDROID_EVENT_TOUCH*)event);
-			break;
-
-		case EVENT_TYPE_DISCONNECT:
-			android_event_disconnect_free((ANDROID_EVENT*)event);
-			break;
-
-		case EVENT_TYPE_CLIPBOARD:
-			android_event_clipboard_free((ANDROID_EVENT_CLIPBOARD*)event);
-			break;
-
-		case EVENT_TYPE_MONITOR_LAYOUT:
-			android_event_monitor_layout_free((ANDROID_EVENT_MONITOR_LAYOUT*)event);
-			break;
-
-		default:
-			break;
 	}
 }

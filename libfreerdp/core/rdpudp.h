@@ -108,12 +108,14 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL rdpUdpTunnelState rdpudp_tunnel_get_state(const rdpUdpTunnel* tunnel);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL rdpudp_tunnel_pop_data(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity,
-                                          size_t* length);
+FREERDP_LOCAL wStream* rdpudp_tunnel_pop_stream(rdpUdpTunnel* tunnel);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_tunnel_pop_autodetect(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity,
                                                 size_t* length);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT32 rdpudp_tunnel_next_timeout_ms(const rdpUdpTunnel* tunnel, UINT64 nowMs);
 
 FREERDP_LOCAL void rdpudp_tunnel_set_active(rdpUdpTunnel* tunnel);
 
@@ -176,6 +178,22 @@ FREERDP_API BOOL rdpudp_test_dtls_bio_timers(void);
 FREERDP_API BOOL rdpudp_test_rdpemt_wire_frames(size_t framePayloadLen, BOOL withSubHeader,
                                                 size_t* queuedFramesOut, size_t* queuedBytesOut,
                                                 size_t* autoDetectCountOut);
+FREERDP_API BOOL rdpudp_test_pop_stream_and_bounds(void);
+FREERDP_API BOOL rdpudp_test_adaptive_poll_pacing(void);
+FREERDP_API BOOL rdpudp_test_ack_coalescing(void);
 FREERDP_API size_t rdpudp_test_lossy_max_dvc_pdu_size(UINT16 negotiatedMtu);
+
+/* Internal deterministic test helpers shared between rdpudp.c and multitransport.c tests. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL rdpUdpTunnel* rdpudp_test_mock_tunnel_new(UINT16 requestedProtocol,
+                                                        UINT16 negotiatedVersion,
+                                                        rdpUdpTunnelState state, UINT64 nowMs);
+FREERDP_LOCAL void rdpudp_test_mock_tunnel_set_state(rdpUdpTunnel* tunnel, rdpUdpTunnelState state,
+                                                     UINT64 nowMs);
+FREERDP_LOCAL void rdpudp_test_mock_tunnel_set_pending_tx(rdpUdpTunnel* tunnel, BOOL hasPending,
+                                                          UINT64 sentAtMs);
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_test_mock_tunnel_push_rx(rdpUdpTunnel* tunnel, const BYTE* data,
+                                                   size_t length);
 
 #endif /* FREERDP_LIB_CORE_RDPUDP_H */

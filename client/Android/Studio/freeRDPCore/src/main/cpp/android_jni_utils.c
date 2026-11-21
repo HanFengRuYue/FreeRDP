@@ -10,39 +10,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
-#include "android_jni_utils.h"
+#include <freerdp/config.h>
 
-#include <locale.h>
-#include <freerdp/channels/channels.h>
-#include <freerdp/log.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <winpr/string.h>
 
-#include "android_jni_callback.h"
-
-#define TAG CLIENT_TAG("android.utils")
-
-JavaVM* g_JavaVm;
-
-JavaVM* getJavaVM()
-{
-	return g_JavaVm;
-}
-
-JNIEnv* getJNIEnv()
-{
-	JNIEnv* env = nullptr;
-	if (!g_JavaVm)
-	{
-		WLog_ERR(TAG, "JavaVM is not initialized");
-		return nullptr;
-	}
-	if ((*g_JavaVm)->GetEnv(g_JavaVm, (void**)&env, JNI_VERSION_1_4) != JNI_OK)
-	{
-		WLog_FATAL(TAG, "Failed to obtain JNIEnv");
-		return nullptr;
-	}
-	return env;
-}
+#include "android_jni_utils.h"
 
 jobject create_string_builder(JNIEnv* env, char* initialStr)
 {

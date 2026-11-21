@@ -45,15 +45,8 @@
 typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 {
 	DRDYNVC_MSG_DATA = 0,
-	DRDYNVC_MSG_TUNNEL_DATA = 1,
-	DRDYNVC_MSG_TUNNEL_STATE = 2
+	DRDYNVC_MSG_TUNNEL_DATA = 1
 } DRDYNVC_MSG_ID;
-
-/* Tunnel data held back until the Soft-Sync Request arrives, see drdynvc_receive_tunnel_pdu */
-#define DRDYNVC_MAX_TUNNEL_BACKLOG 4096
-
-/* Distinct tunnel types a Soft-Sync Response can name */
-#define DRDYNVC_MAX_SOFT_SYNC_TUNNELS 8
 
 WINPR_ATTR_NODISCARD
 static const char* channel_state2str(DVC_CHANNEL_STATE state)
@@ -78,15 +71,11 @@ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL 
 static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr);
 
 WINPR_ATTR_NODISCARD
-static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 tunnelType,
-                               const BYTE* data, UINT32 dataSize, BOOL* close,
-                               DVCMAN_CHANNEL_STATS* stats);
+static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, const BYTE* data,
+                               UINT32 dataSize, BOOL* close, DVCMAN_CHANNEL_STATS* stats);
 
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_send(drdynvcPlugin* drdynvc, wStream* s, DVCMAN_CHANNEL_STATS* stats);
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_send_on(drdynvcPlugin* drdynvc, wStream* s, DVCMAN_CHANNEL_STATS* stats,
-                            UINT32* tunnelType, BOOL continuation);
 
 static void dvcman_wtslistener_free(DVCMAN_LISTENER* listener)
 {
@@ -513,15 +502,6 @@ static void dvcman_channel_release(DVCMAN_CHANNEL* channel)
 		dvcman_channel_free(channel);
 }
 
-/* Waits for a message the channel is writing to be out, see DVCMAN_CHANNEL::tunnelType. */
-static void dvcman_channel_set_tunnel(DVCMAN_CHANNEL* channel, UINT32 tunnelType)
-{
-	WINPR_ASSERT(channel);
-	EnterCriticalSection(&channel->lock);
-	channel->tunnelType = tunnelType;
-	LeaveCriticalSection(&channel->lock);
-}
-
 WINPR_ATTR_NODISCARD
 static UINT dvcchannel_send_close(DVCMAN_CHANNEL* channel)
 {
@@ -800,8 +780,8 @@ static UINT dvcman_write_channel(IWTSVirtualChannel* pChannel, ULONG cbSize, con
 
 	EnterCriticalSection(&(channel->lock));
 	if (channel->state == DVC_CHANNEL_RUNNING && channel->dvcman && channel->dvcman->drdynvc)
-		status = drdynvc_write_data(channel->dvcman->drdynvc, channel->channel_id,
-		                            channel->tunnelType, pBuffer, cbSize, &close, &channel->stats);
+		status = drdynvc_write_data(channel->dvcman->drdynvc, channel->channel_id, pBuffer, cbSize,
+		                            &close, &channel->stats);
 	else
 		status = CHANNEL_RC_BAD_CHANNEL;
 	LeaveCriticalSection(&(channel->lock));
@@ -1332,68 +1312,13 @@ static UINT drdynvc_send_data_pdu_pinned(drdynvcPlugin* drdynvc, wStream* s,
 }
 
 /**
- * Ends the session over data of a tunnelled channel that can no longer be sent in order. The
- * client then reconnects, which is how the main connection handles a broken transport too.
- */
-static void drdynvc_tunnel_abort(drdynvcPlugin* drdynvc, const char* why)
-{
-	WINPR_ASSERT(drdynvc);
-	WINPR_ASSERT(why);
-
-	WLog_Print(drdynvc->log, WLOG_ERROR, "%s, ending the session", why);
-	if (!drdynvc->rdpcontext)
-		return;
-	freerdp_set_last_error_if_not(drdynvc->rdpcontext, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
-	(void)freerdp_abort_connect_context(drdynvc->rdpcontext);
-}
-
-/**
- * Sends a PDU of a channel the way that channel's data travels: on its multitransport tunnel,
- * or on the drdynvc static channel.
- *
- * A tunnel that is gone falls back to the static channel, and tunnelType is set to 0 so the
- * rest of the message follows. A continuation, a later fragment of a message whose start went
- * over the tunnel, cannot: on TCP it could overtake that start or be read without it.
- *
- * @return 0 on success, otherwise a Win32 error code
- */
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_send_on(drdynvcPlugin* drdynvc, wStream* s, DVCMAN_CHANNEL_STATS* stats,
-                            UINT32* tunnelType, BOOL continuation)
-{
-	WINPR_ASSERT(s);
-	WINPR_ASSERT(tunnelType);
-	if (drdynvc && (*tunnelType != 0))
-	{
-		const size_t len = Stream_GetPosition(s);
-		if (freerdp_multitransport_send_dvc(drdynvc->rdpcontext, *tunnelType, Stream_Buffer(s),
-		                                    len))
-		{
-			if (stats)
-				stats->bytesOut += len;
-			Stream_Release(s);
-			return CHANNEL_RC_OK;
-		}
-		if (continuation)
-		{
-			Stream_Release(s);
-			drdynvc_tunnel_abort(drdynvc, "the tunnel failed in the middle of a message");
-			return ERROR_BROKEN_PIPE;
-		}
-		*tunnelType = 0;
-	}
-	return drdynvc_send(drdynvc, s, stats);
-}
-
-/**
  * Function description
  *
  * @return 0 on success, otherwise a Win32 error code
  */
 WINPR_ATTR_NODISCARD
-static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 tunnelType,
-                               const BYTE* data, UINT32 dataSize, BOOL* close,
-                               DVCMAN_CHANNEL_STATS* stats)
+static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, const BYTE* data,
+                               UINT32 dataSize, BOOL* close, DVCMAN_CHANNEL_STATS* stats)
 {
 	size_t pos = 0;
 	UINT8 cbChId = 0;
@@ -1409,7 +1334,6 @@ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 
 
 	/* Resolve transport and MTU chunk budget ONCE per DVC message so DATA_FIRST_PDU and all
 	 * subsequent DATA_PDU fragments stay pinned to the exact same transport and fit UDP-L MTU. */
-	WINPR_UNUSED(tunnelType);
 	rdpMultitransport* multi =
 	    drdynvc->rdpcontext && drdynvc->rdpcontext->rdp
 	        ? drdynvc->rdpcontext->rdp->multitransport
@@ -1670,7 +1594,7 @@ static UINT32 drdynvc_read_variable_uint(wStream* s, int cbLen)
  */
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UINT8 cbChId,
-                                           wStream* s, UINT32 tunnelType)
+                                           wStream* s)
 {
 	UINT status = 0;
 	wStream* data_out = nullptr;
@@ -1753,11 +1677,8 @@ static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UIN
 	}
 	Stream_Write_INT32(data_out, retStatus);
 
-	/* A channel created on a tunnel is read there by the server, so it is answered there. */
-	if (channel && (channel_status == CHANNEL_RC_OK))
-		dvcman_channel_set_tunnel(channel, tunnelType);
-	UINT32 responseTunnel = tunnelType;
-	status = drdynvc_send_on(drdynvc, data_out, nullptr, &responseTunnel, FALSE);
+	/* Control and channel-creation PDUs always remain on TCP. */
+	status = drdynvc_send(drdynvc, data_out, nullptr);
 	if (status != CHANNEL_RC_OK)
 	{
 		WLog_Print(drdynvc->log, WLOG_ERROR, "VirtualChannelWriteEx failed with %s [%08" PRIX32 "]",
@@ -1791,7 +1712,7 @@ static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UIN
  */
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_process_data_first(drdynvcPlugin* drdynvc, int Sp, int cbChId, wStream* s,
-                                       BOOL compressed, UINT32 ThreadingFlags, UINT32 tunnelType)
+                                       BOOL compressed, UINT32 ThreadingFlags)
 {
 	WINPR_ASSERT(drdynvc);
 	if (!Stream_CheckAndLogRequiredLength(
@@ -1818,8 +1739,6 @@ static UINT drdynvc_process_data_first(drdynvcPlugin* drdynvc, int Sp, int cbChI
 
 	UINT status = CHANNEL_RC_OK;
 	BOOL shouldFree = FALSE;
-	if (tunnelType != 0)
-		dvcman_channel_set_tunnel(channel, tunnelType);
 	if (channel->state != DVC_CHANNEL_RUNNING)
 		goto out;
 
@@ -1879,7 +1798,7 @@ out:
  */
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_process_data(drdynvcPlugin* drdynvc, int Sp, int cbChId, wStream* s,
-                                 BOOL compressed, UINT32 ThreadingFlags, UINT32 tunnelType)
+                                 BOOL compressed, UINT32 ThreadingFlags)
 {
 	WINPR_ASSERT(drdynvc);
 	if (!Stream_CheckAndLogRequiredLength(TAG, s, drdynvc_cblen_to_bytes(cbChId)))
@@ -1903,8 +1822,6 @@ static UINT drdynvc_process_data(drdynvcPlugin* drdynvc, int Sp, int cbChId, wSt
 
 	BOOL shouldFree = FALSE;
 	UINT status = CHANNEL_RC_OK;
-	if (tunnelType != 0)
-		dvcman_channel_set_tunnel(channel, tunnelType);
 	if (channel->state != DVC_CHANNEL_RUNNING)
 		goto out;
 
@@ -1961,8 +1878,7 @@ out:
  * @return 0 on success, otherwise a Win32 error code
  */
 WINPR_ATTR_NODISCARD
-static UINT drdynvc_process_close_request(drdynvcPlugin* drdynvc, int Sp, int cbChId, wStream* s,
-                                          UINT32 tunnelType)
+static UINT drdynvc_process_close_request(drdynvcPlugin* drdynvc, int Sp, int cbChId, wStream* s)
 {
 	UINT32 ChannelId = 0;
 	DVCMAN_CHANNEL* channel = nullptr;
@@ -1984,8 +1900,6 @@ static UINT drdynvc_process_close_request(drdynvcPlugin* drdynvc, int Sp, int cb
 		return CHANNEL_RC_OK;
 	}
 
-	if (tunnelType != 0)
-		dvcman_channel_set_tunnel(channel, tunnelType);
 	dvcman_channel_close(channel, TRUE, FALSE);
 	dvcman_return_channel(drdynvc->channel_mgr, channel);
 	dvcman_channel_release(channel);
@@ -2007,79 +1921,11 @@ WINPR_ATTR_NODISCARD
 static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 ThreadingFlags,
                                UINT32 tunnelType);
 
-static void drdynvc_tunnel_backlog_clear(drdynvcPlugin* drdynvc)
-{
-	WINPR_ASSERT(drdynvc);
-	for (size_t x = 0; x < drdynvc->tunnelBacklogCount; x++)
-		Stream_Release(drdynvc->tunnelBacklog[x]);
-	drdynvc->tunnelBacklogCount = 0;
-}
-
-/* Hands up tunnel data that arrived before the Soft-Sync Request, in arrival order. The backlog
- * is taken out first, so a PDU handed up that leads back here finds it empty instead of entries
- * this loop has handed up already. */
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_tunnel_backlog_flush(drdynvcPlugin* drdynvc)
-{
-	WINPR_ASSERT(drdynvc);
-
-	wStream** backlog = drdynvc->tunnelBacklog;
-	UINT32* types = drdynvc->tunnelBacklogTypes;
-	const size_t count = drdynvc->tunnelBacklogCount;
-	drdynvc->tunnelBacklog = nullptr;
-	drdynvc->tunnelBacklogTypes = nullptr;
-	drdynvc->tunnelBacklogCount = 0;
-	drdynvc->tunnelBacklogCapacity = 0;
-
-	UINT error = CHANNEL_RC_OK;
-	for (size_t x = 0; x < count; x++)
-	{
-		const UINT rc = drdynvc_order_recv(drdynvc, backlog[x], TRUE, types[x]);
-		Stream_Release(backlog[x]);
-		if (rc != CHANNEL_RC_OK)
-			error = rc;
-	}
-	free((void*)backlog);
-	free(types);
-	return error;
-}
-
-WINPR_ATTR_NODISCARD
-static BOOL drdynvc_tunnel_backlog_add(drdynvcPlugin* drdynvc, wStream* s, UINT32 tunnelType)
-{
-	WINPR_ASSERT(drdynvc);
-	WINPR_ASSERT(s);
-
-	if (drdynvc->tunnelBacklogCount == drdynvc->tunnelBacklogCapacity)
-	{
-		/* bounded by DRDYNVC_MAX_TUNNEL_BACKLOG, checked anyway */
-		if (drdynvc->tunnelBacklogCapacity > SIZE_MAX / 2 / sizeof(wStream*))
-			return FALSE;
-		const size_t capacity =
-		    (drdynvc->tunnelBacklogCapacity == 0) ? 32 : drdynvc->tunnelBacklogCapacity * 2;
-		wStream** streams =
-		    (wStream**)realloc((void*)drdynvc->tunnelBacklog, capacity * sizeof(wStream*));
-		if (!streams)
-			return FALSE;
-		drdynvc->tunnelBacklog = streams;
-		UINT32* types = realloc(drdynvc->tunnelBacklogTypes, capacity * sizeof(UINT32));
-		if (!types)
-			return FALSE;
-		drdynvc->tunnelBacklogTypes = types;
-		drdynvc->tunnelBacklogCapacity = capacity;
-	}
-	drdynvc->tunnelBacklog[drdynvc->tunnelBacklogCount] = s;
-	drdynvc->tunnelBacklogTypes[drdynvc->tunnelBacklogCount] = tunnelType;
-	drdynvc->tunnelBacklogCount++;
-	return TRUE;
-}
-
 /**
  * A PDU that arrived on a multitransport tunnel. Takes ownership of the stream.
  *
- * [MS-RDPEDYC] 3.2.5.3.1: the client must not read dynamic channel data from a tunnel before it
- * has the Soft-Sync Request, which tells it the server has flushed those channels on TCP. Data
- * that overtakes the request on the faster path waits for it.
+ * Pre-Soft-Sync early UDP frames stay queued in rdpUdpTunnel until Soft-Sync completes and
+ * activates the tunnel; reject any premature tunnel PDU defensively.
  */
 WINPR_ATTR_NODISCARD
 static UINT drdynvc_receive_tunnel_pdu(drdynvcPlugin* drdynvc, wStream* s, UINT32 tunnelType)
@@ -2094,56 +1940,16 @@ static UINT drdynvc_receive_tunnel_pdu(drdynvcPlugin* drdynvc, wStream* s, UINT3
 
 	if (drdynvc_soft_sync_negotiated(drdynvc) && !softSyncDone)
 	{
-		/* Reading on without the request would interleave tunnel and TCP data in no defined
-		 * order, so a server that never sends it ends the session. */
-		if (drdynvc->tunnelBacklogCount >= DRDYNVC_MAX_TUNNEL_BACKLOG)
-		{
-			Stream_Release(s);
-			drdynvc_tunnel_backlog_clear(drdynvc);
-			drdynvc_tunnel_abort(drdynvc,
-			                     "no Soft-Sync Request after the tunnel backlog filled up");
-			return ERROR_INVALID_DATA;
-		}
-		if (!drdynvc_tunnel_backlog_add(drdynvc, s, tunnelType))
-		{
-			/* acknowledged to the server already, dropping it leaves a hole in the stream */
-			Stream_Release(s);
-			drdynvc_tunnel_abort(drdynvc, "no memory to hold tunnel data until the Soft-Sync");
-			return CHANNEL_RC_NO_MEMORY;
-		}
-		return CHANNEL_RC_OK;
+		WLog_Print(drdynvc->log, WLOG_ERROR,
+		           "received UDP DVC PDU on tunnel 0x%08" PRIx32 " before Soft-Sync completed",
+		           tunnelType);
+		Stream_Release(s);
+		return ERROR_INVALID_DATA;
 	}
 
 	const UINT error = drdynvc_order_recv(drdynvc, s, TRUE, tunnelType);
 	Stream_Release(s);
 	return error;
-}
-
-/* A tunnel came up or went away: a deferred Soft-Sync Request can be answered now. */
-WINPR_ATTR_NODISCARD
-static UINT drdynvc_tunnel_state_changed(drdynvcPlugin* drdynvc)
-{
-	WINPR_ASSERT(drdynvc);
-	if (drdynvc->pendingSoftSync)
-	{
-		wStream* s = drdynvc->pendingSoftSync;
-		drdynvc->pendingSoftSync = nullptr;
-		Stream_ResetPosition(s);
-		const UINT error = drdynvc_order_recv(drdynvc, s, TRUE, 0);
-		Stream_Free(s, TRUE);
-		if (error != CHANNEL_RC_OK)
-			return error;
-	}
-
-	/* without a tunnel there is nothing to wait for */
-	EnterCriticalSection(&drdynvc->softSyncLock);
-	const BOOL softSyncDone = drdynvc->softSyncDone;
-	LeaveCriticalSection(&drdynvc->softSyncLock);
-	if (!softSyncDone &&
-	    (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, TUNNELTYPE_UDPFECR) ==
-	     FREERDP_MULTITRANSPORT_TUNNEL_NONE))
-		return drdynvc_tunnel_backlog_flush(drdynvc);
-	return CHANNEL_RC_OK;
 }
 
 static UINT drdynvc_send_soft_sync_response(drdynvcPlugin* drdynvc, const UINT32* tunnelTypes,
@@ -2303,21 +2109,20 @@ static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 Thread
 			return drdynvc_process_capability_request(drdynvc, Sp, cbChId, s);
 
 		case CREATE_REQUEST_PDU:
-			return drdynvc_process_create_request(drdynvc, Sp, cbChId, s, tunnelType);
+			return drdynvc_process_create_request(drdynvc, Sp, cbChId, s);
 
 		case DATA_FIRST_PDU:
 		case DATA_FIRST_COMPRESSED_PDU:
 			return drdynvc_process_data_first(drdynvc, Sp, cbChId, s,
-			                                  (Cmd == DATA_FIRST_COMPRESSED_PDU), ThreadingFlags,
-			                                  tunnelType);
+			                                  (Cmd == DATA_FIRST_COMPRESSED_PDU), ThreadingFlags);
 
 		case DATA_PDU:
 		case DATA_COMPRESSED_PDU:
 			return drdynvc_process_data(drdynvc, Sp, cbChId, s, (Cmd == DATA_COMPRESSED_PDU),
-			                            ThreadingFlags, tunnelType);
+			                            ThreadingFlags);
 
 		case CLOSE_REQUEST_PDU:
-			return drdynvc_process_close_request(drdynvc, Sp, cbChId, s, tunnelType);
+			return drdynvc_process_close_request(drdynvc, Sp, cbChId, s);
 
 		case SOFT_SYNC_REQUEST_PDU:
 			return drdynvc_process_soft_sync_request(drdynvc, Sp, cbChId, s);
@@ -2554,14 +2359,6 @@ static DWORD WINAPI drdynvc_virtual_channel_client_thread(LPVOID arg)
 				           "drdynvc_receive_tunnel_pdu failed with error %" PRIu32 "!", error);
 			}
 		}
-		else if (message.id == DRDYNVC_MSG_TUNNEL_STATE)
-		{
-			if ((error = drdynvc_tunnel_state_changed(drdynvc)))
-			{
-				WLog_Print(drdynvc->log, WLOG_WARN,
-				           "drdynvc_tunnel_state_changed failed with error %" PRIu32 "!", error);
-			}
-		}
 	}
 
 	{
@@ -2633,36 +2430,6 @@ static BOOL drdynvc_on_tunnel_data(void* custom, UINT32 tunnelType, wStream* s)
 	return TRUE;
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL drdynvc_on_tunnel_state(void* custom, UINT32 tunnelType,
-                                    FreeRDP_MultitransportTunnelState state)
-{
-	drdynvcPlugin* drdynvc = custom;
-	WINPR_ASSERT(drdynvc);
-
-	WLog_Print(drdynvc->log, WLOG_DEBUG, "tunnel 0x%08" PRIx32 " is %s", tunnelType,
-	           (state == FREERDP_MULTITRANSPORT_TUNNEL_READY) ? "ready" : "gone");
-
-	if (drdynvc->async)
-	{
-		if (!MessageQueue_Post(drdynvc->queue, nullptr, DRDYNVC_MSG_TUNNEL_STATE, nullptr, nullptr))
-		{
-			WLog_Print(drdynvc->log, WLOG_ERROR, "MessageQueue_Post failed!");
-			return FALSE;
-		}
-		return TRUE;
-	}
-
-	const UINT error = drdynvc_tunnel_state_changed(drdynvc);
-	if (error)
-	{
-		WLog_Print(drdynvc->log, WLOG_WARN,
-		           "drdynvc_tunnel_state_changed failed with error %" PRIu32 "!", error);
-		return FALSE;
-	}
-	return TRUE;
-}
-
 static void drdynvc_soft_sync_reset(drdynvcPlugin* drdynvc)
 {
 	WINPR_ASSERT(drdynvc);
@@ -2678,9 +2445,6 @@ static void drdynvc_soft_sync_reset(drdynvcPlugin* drdynvc)
 		drdynvc->softSyncDone = FALSE;
 		drdynvc->softSyncResponse = nullptr;
 	}
-	Stream_Free(drdynvc->pendingSoftSync, TRUE);
-	drdynvc->pendingSoftSync = nullptr;
-	drdynvc_tunnel_backlog_clear(drdynvc);
 }
 
 /* After this no tunnel event reaches the plugin. */
@@ -2800,7 +2564,7 @@ static UINT drdynvc_virtual_channel_event_connected(drdynvcPlugin* drdynvc, LPVO
 		drdynvc_soft_sync_reset(drdynvc);
 		const FreeRDP_MultitransportDvcCallbacks callbacks = {
 			.TunnelDataReceived = drdynvc_on_tunnel_data,
-			.TunnelStateChanged = drdynvc_on_tunnel_state,
+			.TunnelStateChanged = nullptr,
 			.DataOnTunnelThread = FALSE
 		};
 		if (!freerdp_multitransport_set_dvc_callbacks(drdynvc->rdpcontext, &callbacks, drdynvc))
@@ -2910,8 +2674,6 @@ static UINT drdynvc_virtual_channel_event_terminated(drdynvcPlugin* drdynvc)
 	drdynvc->queue = nullptr;
 
 	drdynvc_soft_sync_reset(drdynvc);
-	free((void*)drdynvc->tunnelBacklog);
-	free(drdynvc->tunnelBacklogTypes);
 
 	if (drdynvc->channel_mgr)
 	{

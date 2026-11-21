@@ -21,7 +21,6 @@
 #define EVENT_TYPE_DISCONNECT 3
 #define EVENT_TYPE_KEY_UNICODE 4
 #define EVENT_TYPE_CLIPBOARD 5
-#define EVENT_TYPE_KEY_AS_UNICODE 6
 #define EVENT_TYPE_TOUCH 7
 #define EVENT_TYPE_MONITOR_LAYOUT 8
 
@@ -41,15 +40,6 @@ typedef struct
 	int flags;
 	UINT16 scancode;
 } ANDROID_EVENT_KEY;
-
-typedef struct
-{
-	int type;
-	UINT16 flags;
-	UINT32 scancode;
-	UINT32 modmask;
-	char str[5];
-} ANDROID_EVENT_KEY_AS_UNICODE;
 
 typedef struct
 {
@@ -83,6 +73,17 @@ typedef struct
 	UINT32 height;
 } ANDROID_EVENT_MONITOR_LAYOUT;
 
+typedef union
+{
+	int type;
+	ANDROID_EVENT base;
+	ANDROID_EVENT_KEY key;
+	ANDROID_EVENT_CURSOR cursor;
+	ANDROID_EVENT_CLIPBOARD clipboard;
+	ANDROID_EVENT_TOUCH touch;
+	ANDROID_EVENT_MONITOR_LAYOUT monitor_layout;
+} ANDROID_EVENT_SLOT;
+
 typedef struct
 {
 	size_t capacity;
@@ -90,31 +91,28 @@ typedef struct
 	size_t head;
 	size_t tail;
 	HANDLE isSet;
-	ANDROID_EVENT** events;
+	ANDROID_EVENT_SLOT* events;
 	CRITICAL_SECTION lock;
 	BOOL lockInitialized;
+	BOOL signaled;
 	BOOL shuttingDown;
 } ANDROID_EVENT_QUEUE;
 
-FREERDP_LOCAL BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event);
+FREERDP_LOCAL BOOL android_push_event(freerdp* inst, const ANDROID_EVENT_SLOT* event);
 
 FREERDP_LOCAL HANDLE android_get_handle(freerdp* inst);
 FREERDP_LOCAL BOOL android_check_handle(freerdp* inst);
 
-FREERDP_LOCAL ANDROID_EVENT_KEY* android_event_key_new(int flags, UINT16 scancode);
-FREERDP_LOCAL ANDROID_EVENT_KEY* android_event_unicodekey_new(UINT16 flags, UINT16 key);
-FREERDP_LOCAL ANDROID_EVENT_KEY_AS_UNICODE*
-android_event_key_as_unicode_new(UINT16 flags, UINT32 scancode, const WCHAR* wstr, size_t wlen,
-                                 UINT32 modmask);
-FREERDP_LOCAL ANDROID_EVENT_CURSOR* android_event_cursor_new(UINT16 flags, UINT16 x, UINT16 y);
-FREERDP_LOCAL ANDROID_EVENT_TOUCH* android_event_touch_new(int contactId, int x, int y, int action);
-FREERDP_LOCAL ANDROID_EVENT_MONITOR_LAYOUT* android_event_monitor_layout_new(UINT32 width,
-                                                                            UINT32 height);
-FREERDP_LOCAL ANDROID_EVENT* android_event_disconnect_new(void);
-FREERDP_LOCAL ANDROID_EVENT_CLIPBOARD*
-android_event_clipboard_new(const void* data, size_t data_length, const char* mimeType);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_key_new(int flags, UINT16 scancode);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_unicodekey_new(UINT16 flags, UINT16 key);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_cursor_new(UINT16 flags, UINT16 x, UINT16 y);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_touch_new(int contactId, int x, int y, int action);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_monitor_layout_new(UINT32 width, UINT32 height);
+FREERDP_LOCAL ANDROID_EVENT_SLOT android_event_disconnect_new(void);
+FREERDP_LOCAL BOOL android_event_clipboard_init(ANDROID_EVENT_SLOT* slot, const void* data,
+                                                size_t data_length, const char* mimeType);
 
-FREERDP_LOCAL void android_event_free(ANDROID_EVENT* event);
+FREERDP_LOCAL void android_event_slot_clear(ANDROID_EVENT_SLOT* slot);
 
 FREERDP_LOCAL BOOL android_event_queue_init(freerdp* inst);
 FREERDP_LOCAL void android_event_queue_uninit(freerdp* inst);

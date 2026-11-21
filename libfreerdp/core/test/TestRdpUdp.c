@@ -549,7 +549,12 @@ int TestRdpUdp(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 		{ "v1_recv_edge_cases", rdpudp_test_v1_recv_edge_cases },
 		{ "dtls_bio_timers", rdpudp_test_dtls_bio_timers },
 		{ "rdpemt_wire_frames", test_rdpemt_wire_frames },
-		{ "multitransport_soft_sync_and_state", multitransport_test_soft_sync_and_state }
+		{ "rdpemt_pop_stream_and_bounds", rdpudp_test_pop_stream_and_bounds },
+		{ "adaptive_poll_pacing", rdpudp_test_adaptive_poll_pacing },
+		{ "ack_coalescing", rdpudp_test_ack_coalescing },
+		{ "multitransport_soft_sync_and_state", multitransport_test_soft_sync_and_state },
+		{ "multitransport_adaptive_timer_and_delivery",
+		  multitransport_test_adaptive_timer_and_delivery }
 	};
 
 	for (size_t i = 0; i < ARRAYSIZE(cases); i++)
@@ -559,6 +564,7 @@ int TestRdpUdp(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 			(void)fprintf(stderr, "TestRdpUdp failed: %s\n", cases[i].name);
 			return -1;
 		}
+		(void)fprintf(stdout, "TestRdpUdp passed: %s\n", cases[i].name);
 	}
 	return 0;
 }

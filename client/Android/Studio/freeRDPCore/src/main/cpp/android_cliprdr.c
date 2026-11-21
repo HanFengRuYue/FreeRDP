@@ -145,8 +145,6 @@ static void android_cliprdr_expire_stale_request(androidContext* afc)
 		afc->clipboardRequestPending = FALSE;
 		afc->clipboardFormatListPending = FALSE;
 		afc->clipboardRequestStartedMs = 0;
-		if (afc->clipboardRequestEvent)
-			(void)SetEvent(afc->clipboardRequestEvent);
 	}
 }
 
@@ -162,7 +160,7 @@ static UINT android_cliprdr_send_client_format_data_request(CliprdrClientContext
 
 	afc = (androidContext*)cliprdr->custom;
 
-	if (!afc || !afc->clipboardRequestEvent || !cliprdr->ClientFormatDataRequest)
+	if (!afc || !cliprdr->ClientFormatDataRequest)
 		goto fail;
 	android_cliprdr_expire_stale_request(afc);
 	if (afc->clipboardRequestPending)
@@ -174,14 +172,12 @@ static UINT android_cliprdr_send_client_format_data_request(CliprdrClientContext
 	afc->requestedFormatId = formatId;
 	afc->clipboardRequestPending = TRUE;
 	afc->clipboardRequestStartedMs = GetTickCount64();
-	(void)ResetEvent(afc->clipboardRequestEvent);
 	rc = cliprdr->ClientFormatDataRequest(cliprdr, &formatDataRequest);
 	if (rc != CHANNEL_RC_OK)
 	{
 		afc->requestedFormatId = 0;
 		afc->clipboardRequestPending = FALSE;
 		afc->clipboardRequestStartedMs = 0;
-		(void)SetEvent(afc->clipboardRequestEvent);
 	}
 fail:
 	return rc;
@@ -227,8 +223,6 @@ static void android_cliprdr_complete_server_format_data_request(CliprdrClientCon
 	afc->clipboardRequestPending = FALSE;
 	afc->clipboardFormatListPending = FALSE;
 	afc->clipboardRequestStartedMs = 0;
-	if (afc->clipboardRequestEvent)
-		(void)SetEvent(afc->clipboardRequestEvent);
 
 	if (requestLatest)
 	{
@@ -280,7 +274,6 @@ static UINT android_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
 	if ((rc = android_cliprdr_send_client_format_list(cliprdr)) != CHANNEL_RC_OK)
 		return rc;
 
-	afc->clipboardSync = TRUE;
 	return CHANNEL_RC_OK;
 }
 
@@ -292,7 +285,6 @@ static UINT android_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
 static UINT android_cliprdr_server_capabilities(CliprdrClientContext* cliprdr,
                                                 const CLIPRDR_CAPABILITIES* capabilities)
 {
-	CLIPRDR_CAPABILITY_SET* capabilitySet;
 	androidContext* afc;
 
 	if (!cliprdr || !capabilities)
@@ -302,20 +294,6 @@ static UINT android_cliprdr_server_capabilities(CliprdrClientContext* cliprdr,
 
 	if (!afc)
 		return ERROR_INVALID_PARAMETER;
-
-	for (UINT32 index = 0; index < capabilities->cCapabilitiesSets; index++)
-	{
-		capabilitySet = &(capabilities->capabilitySets[index]);
-
-		if ((capabilitySet->capabilitySetType == CB_CAPSTYPE_GENERAL) &&
-		    (capabilitySet->capabilitySetLength >= CB_CAPSTYPE_GENERAL_LEN))
-		{
-			CLIPRDR_GENERAL_CAPABILITY_SET* generalCapabilitySet =
-			    (CLIPRDR_GENERAL_CAPABILITY_SET*)capabilitySet;
-			afc->clipboardCapabilities = generalCapabilitySet->generalFlags;
-			break;
-		}
-	}
 
 	return CHANNEL_RC_OK;
 }
@@ -576,12 +554,12 @@ android_cliprdr_server_format_data_response(CliprdrClientContext* cliprdr,
 			jstring jdata = jniNewStringUTF(env, data, (int)size);
 			if (jdata && !(*env)->ExceptionCheck(env))
 			{
-				freerdp_callback("OnRemoteClipboardChanged", "(JLjava/lang/String;)V",
-				                 (jlong)instance, jdata);
-				(*env)->DeleteLocalRef(env, jdata);
+				freerdp_callback_id(ANDROID_CB_ON_REMOTE_CLIPBOARD_CHANGED, (jlong)instance, jdata);
 			}
 			if ((*env)->ExceptionCheck(env))
 				(*env)->ExceptionClear(env);
+			if (jdata)
+				(*env)->DeleteLocalRef(env, jdata);
 		}
 		free(data);
 		if (attached == JNI_TRUE)
@@ -624,19 +602,12 @@ static UINT android_cliprdr_server_file_contents_response(
 BOOL android_cliprdr_init(androidContext* afc, CliprdrClientContext* cliprdr)
 {
 	wClipboard* clipboard;
-	HANDLE hevent;
 
 	if (!afc || !cliprdr)
 		return FALSE;
 
-	if (!(hevent = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
-		return FALSE;
-
 	if (!(clipboard = ClipboardCreate()))
-	{
-		(void)CloseHandle(hevent);
 		return FALSE;
-	}
 
 	afc->cliprdr = cliprdr;
 	afc->clipboard = clipboard;
@@ -644,7 +615,6 @@ BOOL android_cliprdr_init(androidContext* afc, CliprdrClientContext* cliprdr)
 	afc->clipboardRequestPending = FALSE;
 	afc->clipboardFormatListPending = FALSE;
 	afc->clipboardRequestStartedMs = 0;
-	afc->clipboardRequestEvent = hevent;
 	cliprdr->custom = (void*)afc;
 	cliprdr->MonitorReady = android_cliprdr_monitor_ready;
 	cliprdr->ServerCapabilities = android_cliprdr_server_capabilities;
@@ -676,8 +646,5 @@ BOOL android_cliprdr_uninit(androidContext* afc, CliprdrClientContext* cliprdr)
 	if (afc->clipboard)
 		ClipboardDestroy(afc->clipboard);
 	afc->clipboard = nullptr;
-	if (afc->clipboardRequestEvent)
-		(void)CloseHandle(afc->clipboardRequestEvent);
-	afc->clipboardRequestEvent = nullptr;
 	return TRUE;
 }

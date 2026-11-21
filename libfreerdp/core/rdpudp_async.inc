@@ -13,25 +13,26 @@ static void rdpudp_async_fail(rdpUdpTunnel* tunnel, UINT32 stage)
 
 static BOOL rdpudp_async_queue(rdpUdpTunnel* tunnel, const BYTE* data, size_t length)
 {
-	if ((!data && length > 0) || length > UINT16_MAX ||
+	if (!data || length == 0 || length > UINT16_MAX ||
 	    tunnel->rxQueuedFrames >= RDPUDP_MAX_QUEUED_FRAMES ||
 	    length > RDPUDP_MAX_QUEUED_BYTES - tunnel->rxQueuedBytes)
 	{
 		tunnel->result.droppedPackets++;
 		return FALSE;
 	}
-	rdpUdpFrame* frame = (rdpUdpFrame*)malloc(sizeof(*frame) + length);
-	if (!frame)
+	BYTE* buf = (BYTE*)malloc(length);
+	if (!buf)
 		return FALSE;
-	frame->next = nullptr;
-	frame->length = length;
-	if (length > 0)
-		memcpy(frame->data, data, length);
-	if (tunnel->rxTail)
-		tunnel->rxTail->next = frame;
-	else
-		tunnel->rxHead = frame;
-	tunnel->rxTail = frame;
+	memcpy(buf, data, length);
+	wStream* s = Stream_New(buf, length);
+	if (!s)
+	{
+		free(buf);
+		return FALSE;
+	}
+	const size_t tailIndex =
+	    (tunnel->rxQueueHead + tunnel->rxQueuedFrames) % RDPUDP_MAX_QUEUED_FRAMES;
+	tunnel->rxQueue[tailIndex] = s;
 	tunnel->rxQueuedBytes += length;
 	tunnel->rxQueuedFrames++;
 	return TRUE;
@@ -269,15 +270,15 @@ rdpUdpTunnel* rdpudp_tunnel_begin(rdpRdp* rdp, UINT32 requestId, UINT16 requeste
 		rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_INVALID_ENDPOINT);
 		return tunnel;
 	}
-	wStream* syn = Stream_New(nullptr, RDPUDP_DEFAULT_MTU);
-	if (!syn || !rdpudp_write_syn(syn, requestedProtocol, cookie, &tunnel->result.initialSequence))
+	wStream synBuf = WINPR_C_ARRAY_INIT;
+	wStream* syn = Stream_StaticInit(&synBuf, tunnel->synPacket, sizeof(tunnel->synPacket));
+	if (!rdpudp_write_syn(syn, requestedProtocol, cookie, &tunnel->result.initialSequence))
 	{
 		Stream_Free(syn, TRUE);
 		rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_RESOURCE);
 		return tunnel;
 	}
 	tunnel->synPacketLength = Stream_GetPosition(syn);
-	memcpy(tunnel->synPacket, Stream_Buffer(syn), tunnel->synPacketLength);
 	Stream_Free(syn, TRUE);
 	connection->sock = rdpudp_connect_socket(rdp, &tunnel->result.lastSocketError,
 	                                         &tunnel->result.failureStage);
@@ -295,8 +296,7 @@ rdpUdpTunnel* rdpudp_tunnel_begin(rdpRdp* rdp, UINT32 requestId, UINT16 requeste
 		rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_SOCKET_CONNECT);
 		return tunnel;
 	}
-	const int sent = _send(connection->sock, (const char*)tunnel->synPacket,
-	                       WINPR_ASSERTING_INT_CAST(int, tunnel->synPacketLength), 0);
+	const int sent = rdpudp_send_retry(connection->sock, tunnel->synPacket, tunnel->synPacketLength);
 	if (sent != WINPR_ASSERTING_INT_CAST(int, tunnel->synPacketLength))
 	{
 		tunnel->result.lastSocketError = rdpudp_socket_error();
@@ -415,8 +415,8 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 
 	if (tunnel->state == RDPUDP_TUNNEL_STATE_SYN_SENT)
 	{
-		BYTE packet[RDPUDP_RECV_BUFFER_SIZE] = { 0 };
-		const int received = _recv(tunnel->connection->sock, (char*)packet, sizeof(packet), 0);
+		BYTE packet[RDPUDP_RECV_BUFFER_SIZE];
+		const int received = rdpudp_recv_retry(tunnel->connection->sock, packet, sizeof(packet));
 		if (received > 0)
 		{
 			tunnel->result.bytesReceived += (UINT32)received;
@@ -441,7 +441,7 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 		else if (received < 0)
 		{
 			const int error = WSAGetLastError();
-			if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS)
+			if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEINTR)
 			{
 				tunnel->result.lastSocketError = error;
 				rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_SYN_RECV);
@@ -457,8 +457,9 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 				ok = FALSE;
 				goto out;
 			}
-			const int sent = _send(tunnel->connection->sock, (const char*)tunnel->synPacket,
-			                       WINPR_ASSERTING_INT_CAST(int, tunnel->synPacketLength), 0);
+			const int sent =
+			    rdpudp_send_retry(tunnel->connection->sock, tunnel->synPacket,
+			                      tunnel->synPacketLength);
 			if (sent <= 0)
 			{
 				tunnel->result.lastSocketError = rdpudp_socket_error();
@@ -483,8 +484,16 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 			ok = FALSE;
 			goto out;
 		}
+		tunnel->connection->deferAck = TRUE;
 		const TlsHandshakeResult rc = freerdp_tls_handshake(tunnel->tls);
+		tunnel->connection->deferAck = FALSE;
 		if (rc != TLS_HANDSHAKE_SUCCESS && rc != TLS_HANDSHAKE_CONTINUE)
+		{
+			rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_TLS_HANDSHAKE);
+			ok = FALSE;
+			goto out;
+		}
+		if (!rdpudp_connection_flush_ack(tunnel->connection))
 		{
 			rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_TLS_HANDSHAKE);
 			ok = FALSE;
@@ -512,7 +521,10 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 		goto out;
 	}
 
-	if (!rdpudp_async_read_plaintext(tunnel))
+	tunnel->connection->deferAck = TRUE;
+	const BOOL readOk = rdpudp_async_read_plaintext(tunnel);
+	tunnel->connection->deferAck = FALSE;
+	if (!readOk)
 	{
 		const UINT32 stage =
 		    tunnel->result.failureStage != RDPUDP_CLIENT_FAILURE_NONE
@@ -521,6 +533,12 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 		               ? RDPUDP_CLIENT_FAILURE_TUNNEL_RESPONSE
 		               : RDPUDP_CLIENT_FAILURE_SYN_RECV);
 		rdpudp_async_fail(tunnel, stage);
+		ok = FALSE;
+		goto out;
+	}
+	if (!rdpudp_connection_flush_ack(tunnel->connection))
+	{
+		rdpudp_async_fail(tunnel, RDPUDP_CLIENT_FAILURE_TRANSPORT_TIMEOUT);
 		ok = FALSE;
 		goto out;
 	}
@@ -538,6 +556,8 @@ BOOL rdpudp_tunnel_poll(rdpUdpTunnel* tunnel)
 	}
 
 out:
+	if (tunnel->connection)
+		tunnel->connection->deferAck = FALSE;
 	LeaveCriticalSection(&tunnel->lock);
 	return ok;
 }
@@ -567,31 +587,24 @@ rdpUdpTunnelState rdpudp_tunnel_get_state(const rdpUdpTunnel* tunnel)
 	return state;
 }
 
-BOOL rdpudp_tunnel_pop_data(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity, size_t* length)
+wStream* rdpudp_tunnel_pop_stream(rdpUdpTunnel* tunnel)
 {
-	if (length)
-		*length = 0;
-	if (!tunnel || !data || !length)
-		return FALSE;
+	if (!tunnel)
+		return nullptr;
 
 	EnterCriticalSection(&tunnel->lock);
-	BOOL ok = FALSE;
-	rdpUdpFrame* frame = tunnel->rxHead;
-	if (frame && frame->length <= capacity)
+	wStream* s = nullptr;
+	if (tunnel->rxQueuedFrames > 0)
 	{
-		tunnel->rxHead = frame->next;
-		if (!tunnel->rxHead)
-			tunnel->rxTail = nullptr;
-		if (frame->length > 0)
-			memcpy(data, frame->data, frame->length);
-		*length = frame->length;
-		tunnel->rxQueuedBytes -= frame->length;
+		s = tunnel->rxQueue[tunnel->rxQueueHead];
+		tunnel->rxQueue[tunnel->rxQueueHead] = nullptr;
+		tunnel->rxQueueHead = (tunnel->rxQueueHead + 1u) % RDPUDP_MAX_QUEUED_FRAMES;
 		tunnel->rxQueuedFrames--;
-		free(frame);
-		ok = TRUE;
+		const size_t len = s ? Stream_Length(s) : 0;
+		tunnel->rxQueuedBytes = (tunnel->rxQueuedBytes >= len) ? (tunnel->rxQueuedBytes - len) : 0;
 	}
 	LeaveCriticalSection(&tunnel->lock);
-	return ok;
+	return s;
 }
 
 BOOL rdpudp_tunnel_pop_autodetect(rdpUdpTunnel* tunnel, BYTE* data, size_t capacity, size_t* length)
@@ -619,6 +632,127 @@ BOOL rdpudp_tunnel_pop_autodetect(rdpUdpTunnel* tunnel, BYTE* data, size_t capac
 	}
 	LeaveCriticalSection(&tunnel->lock);
 	return ok;
+}
+
+UINT32 rdpudp_tunnel_next_timeout_ms(const rdpUdpTunnel* tunnel, UINT64 nowMs)
+{
+	if (!tunnel)
+		return UINT32_MAX;
+
+	rdpUdpTunnel* mutableTunnel = (rdpUdpTunnel*)tunnel;
+	EnterCriticalSection(&mutableTunnel->lock);
+	UINT32 timeoutMs = UINT32_MAX;
+	const rdpUdpConnection* conn = tunnel->connection;
+	if (tunnel->aborted || !conn || tunnel->state == RDPUDP_TUNNEL_STATE_IDLE ||
+	    tunnel->state == RDPUDP_TUNNEL_STATE_FAILED || tunnel->state == RDPUDP_TUNNEL_STATE_CLOSED)
+	{
+		goto out;
+	}
+
+	if (tunnel->state != RDPUDP_TUNNEL_STATE_READY && tunnel->state != RDPUDP_TUNNEL_STATE_ACTIVE)
+	{
+		/* Handshake phases (SYN, TLS/DTLS, RDPEMT create) use fast cadence. */
+		timeoutMs = RDPUDP_POLL_FAST_MS;
+		goto out;
+	}
+
+	if (conn->readPayload != nullptr || conn->ackPending ||
+	    (tunnel->state == RDPUDP_TUNNEL_STATE_ACTIVE && tunnel->rxQueuedFrames > 0) ||
+	    tunnel->autoDetectQueuedFrames > 0)
+	{
+		timeoutMs = RDPUDP_POLL_FAST_MS;
+		goto out;
+	}
+
+	UINT64 bestDelay = RDPUDP2_KEEPALIVE_INTERVAL_MS;
+
+	if (!conn->lossy)
+	{
+		const UINT32 rto = (conn->negotiatedVersion == RDPUDP_PROTOCOL_VERSION_3)
+		                       ? RDPUDP2_RETRANSMIT_TIMEOUT_MS
+		                       : rdpudp1_retransmit_timeout_ms(conn);
+		for (size_t x = 0; x < ARRAYSIZE(conn->pending); x++)
+		{
+			const rdpUdpPendingPacket* pkt = &conn->pending[x];
+			if (!pkt->inUse)
+				continue;
+			const UINT64 deadline = pkt->lastSentMs + rto;
+			const UINT64 rem = (deadline > nowMs) ? (deadline - nowMs) : 0;
+			if (rem < bestDelay)
+				bestDelay = rem;
+		}
+	}
+	else
+	{
+		if (conn->lossyOutOfOrderSinceMs != 0)
+		{
+			const UINT64 deadline =
+			    conn->lossyOutOfOrderSinceMs + RDPUDP1_LOSSY_OUT_OF_ORDER_TIMEOUT_MS;
+			const UINT64 rem = (deadline > nowMs) ? (deadline - nowMs) : 0;
+			if (rem < bestDelay)
+				bestDelay = rem;
+		}
+		if (tunnel->tls && tunnel->tls->ssl)
+		{
+			struct timeval timeleft = WINPR_C_ARRAY_INIT;
+			if (DTLSv1_get_timeout(tunnel->tls->ssl, &timeleft) > 0)
+			{
+				const INT64 ms = rdpudp_timeval_to_ms_clamped(&timeleft);
+				const UINT64 rem = ms > 0 ? (UINT64)ms : 0;
+				if (rem < bestDelay)
+					bestDelay = rem;
+			}
+			else if (conn->dtlsTimeoutDeadlineMs != 0)
+			{
+				const UINT64 rem =
+				    (conn->dtlsTimeoutDeadlineMs > nowMs) ? (conn->dtlsTimeoutDeadlineMs - nowMs) : 0;
+				if (rem < bestDelay)
+					bestDelay = rem;
+			}
+		}
+		else if (conn->dtlsTimeoutDeadlineMs != 0)
+		{
+			const UINT64 rem =
+			    (conn->dtlsTimeoutDeadlineMs > nowMs) ? (conn->dtlsTimeoutDeadlineMs - nowMs) : 0;
+			if (rem < bestDelay)
+				bestDelay = rem;
+		}
+	}
+
+	const UINT64 keepaliveInterval =
+	    (conn->negotiatedVersion == RDPUDP_PROTOCOL_VERSION_3)
+	        ? RDPUDP2_KEEPALIVE_INTERVAL_MS
+	        : RDPUDP1_KEEPALIVE_INTERVAL_MS;
+	const UINT64 lastActivity = (conn->lastSendMs > conn->lastKeepaliveMs)
+	                                ? conn->lastSendMs
+	                                : conn->lastKeepaliveMs;
+	const BOOL canKeepalive =
+	    (conn->negotiatedVersion != RDPUDP_PROTOCOL_VERSION_3) || conn->recvSequenceInitialized;
+	if (canKeepalive && lastActivity > 0)
+	{
+		const UINT64 deadline = lastActivity + keepaliveInterval;
+		const UINT64 rem = (deadline > nowMs) ? (deadline - nowMs) : 0;
+		if (rem < bestDelay)
+			bestDelay = rem;
+	}
+
+	if (conn->lastReceiveMs > 0)
+	{
+		const UINT64 deadline = conn->lastReceiveMs + RDPUDP_IDLE_TIMEOUT_MS;
+		const UINT64 rem = (deadline > nowMs) ? (deadline - nowMs) : 0;
+		if (rem < bestDelay)
+			bestDelay = rem;
+	}
+
+	if (bestDelay < RDPUDP_POLL_FAST_MS)
+		bestDelay = RDPUDP_POLL_FAST_MS;
+	if (bestDelay > RDPUDP2_KEEPALIVE_INTERVAL_MS)
+		bestDelay = RDPUDP2_KEEPALIVE_INTERVAL_MS;
+	timeoutMs = (UINT32)bestDelay;
+
+out:
+	LeaveCriticalSection(&mutableTunnel->lock);
+	return timeoutMs;
 }
 
 void rdpudp_tunnel_set_active(rdpUdpTunnel* tunnel)

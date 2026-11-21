@@ -20,15 +20,10 @@ extern "C"
 {
 #endif
 
-	FREERDP_LOCAL JNIEnv* getJNIEnv();
-	FREERDP_LOCAL JavaVM* getJavaVM();
-
 	FREERDP_LOCAL char* get_string_from_string_builder(JNIEnv* env, jobject strBuilder);
 	FREERDP_LOCAL jobject create_string_builder(JNIEnv* env, char* initialStr);
 	FREERDP_LOCAL char* jniStringToUtf8(JNIEnv* env, jstring input, size_t* length);
 	FREERDP_LOCAL jstring jniNewStringUTF(JNIEnv* env, const char* in, int len);
-
-	FREERDP_LOCAL extern JavaVM* g_JavaVm;
 
 #ifdef __cplusplus
 }

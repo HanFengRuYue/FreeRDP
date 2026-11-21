@@ -24,7 +24,7 @@
 #include <pthread.h>
 
 #include <winpr/assert.h>
-#include <winpr/image.h>
+#include <winpr/interlocked.h>
 #include <winpr/string.h>
 
 #include <freerdp/freerdp.h>
@@ -34,10 +34,8 @@
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/gdi/gfx.h>
 #include <freerdp/client/rdpei.h>
-#include <freerdp/client/rdpgfx.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/codec/h264.h>
-#include <freerdp/codec/video.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
@@ -55,7 +53,6 @@
 #include "android_jni_utils.h"
 #include "android_cliprdr.h"
 #include "android_disp.h"
-#include "android_rail.h"
 #include "android_freerdp_jni.h"
 
 #if defined(WITH_GPROF)
@@ -79,6 +76,12 @@
 
 #define ANDROID_RECONNECT_MAX_DELAY_MS 3000
 
+/* Must match FREERDP_TRANSPORT_SNAPSHOT_* in libfreerdp/core/multitransport.h. */
+#define ANDROID_TRANSPORT_SNAPSHOT_VERSION 1LL
+#define ANDROID_TRANSPORT_SNAPSHOT_FIELDS 36u
+#define ANDROID_TRANSPORT_SNAPSHOT_FLAGS_INDEX 6u
+#define ANDROID_TRANSPORT_FLAG_RECONNECT_REQUESTED 0x02LL
+
 /*
  * The Android shim can be rebuilt before the ExternalProject install tree has
  * refreshed freerdp.h.  Keep this declaration local so incremental native
@@ -88,9 +91,6 @@ FREERDP_API BOOL freerdp_get_transport_snapshot(const rdpRdp* rdp, INT64* values
 
 static jclass gJavaActivityClass;
 static jmethodID gOnPointerSetMethod;
-static jmethodID gOnRailWindowUpdateMethod;
-
-static UINT android_UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurface* surface);
 
 static void android_OnChannelConnectedEventHandler(void* context,
                                                    const ChannelConnectedEventArgs* e)
@@ -115,24 +115,12 @@ static void android_OnChannelConnectedEventHandler(void* context,
 		if (!android_disp_init(afc, (DispClientContext*)e->pInterface))
 			WLog_ERR(TAG, "failed to initialize display-control channel");
 	}
-	else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0)
-	{
-		if (!android_rail_init(afc, (RailClientContext*)e->pInterface))
-			WLog_ERR(TAG, "failed to initialize rail channel");
-	}
 	else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0)
 	{
 		/* Native multi-touch: stash the rdpei client context so freerdp_send_touch can drive
 		 * TouchBegin/Update/End. The plugin self-initialises; we only need the handle. */
 		afc->rdpei = (RdpeiClientContext*)e->pInterface;
 		WLog_DBG(TAG, "rdpei channel connected");
-	}
-	else if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
-	{
-		freerdp_client_OnChannelConnectedEventHandler(context, e);
-		RdpgfxClientContext* gfx = (RdpgfxClientContext*)e->pInterface;
-		if (gfx)
-			gfx->UpdateWindowFromSurface = android_UpdateWindowFromSurface;
 	}
 	else
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
@@ -158,10 +146,6 @@ static void android_OnChannelDisconnectedEventHandler(void* context,
 	else if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
 	{
 		android_disp_uninit(afc, (DispClientContext*)e->pInterface);
-	}
-	else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0)
-	{
-		android_rail_uninit(afc, (RailClientContext*)e->pInterface);
 	}
 	else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0)
 	{
@@ -228,8 +212,8 @@ static BOOL android_end_paint(rdpContext* context)
 		y2 = MAX(y2, cinvalid[i].y + cinvalid[i].h);
 	}
 
-	freerdp_callback("OnGraphicsUpdate", "(JIIII)V", (jlong)context->instance, x1, y1, x2 - x1,
-	                 y2 - y1);
+	freerdp_callback_id(ANDROID_CB_ON_GRAPHICS_UPDATE, (jlong)context->instance, x1, y1, x2 - x1,
+	                    y2 - y1);
 
 	hwnd->invalid->null = TRUE;
 	hwnd->ninvalid = 0;
@@ -263,8 +247,8 @@ static BOOL android_desktop_resize(rdpContext* context)
 	if (context->gdi && !gdi_resize(context->gdi, width, height))
 		return FALSE;
 
-	freerdp_callback("OnGraphicsResize", "(JIII)V", (jlong)context->instance, width, height,
-	                 freerdp_settings_get_uint32(context->settings, FreeRDP_ColorDepth));
+	freerdp_callback_id(ANDROID_CB_ON_GRAPHICS_RESIZE, (jlong)context->instance, width, height,
+	                    freerdp_settings_get_uint32(context->settings, FreeRDP_ColorDepth));
 	return TRUE;
 }
 
@@ -277,9 +261,6 @@ static BOOL android_pre_connect(freerdp* instance)
 
 	if (!settings)
 		return FALSE;
-
-	((androidContext*)instance->context)->multitransportRequested =
-	    freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport);
 
 	/* Always route the full X.509 chain through PocketRDP's pin/TOFU callback. The legacy
 	 * VerifyCertificateEx callback only runs for certificates that fail CA validation, which lets
@@ -309,7 +290,7 @@ static BOOL android_pre_connect(freerdp* instance)
 		return FALSE;
 	}
 
-	freerdp_callback("OnPreConnect", "(J)V", (jlong)instance);
+	freerdp_callback_id(ANDROID_CB_ON_PRE_CONNECT, (jlong)instance);
 	return TRUE;
 }
 
@@ -381,27 +362,35 @@ static BOOL android_Pointer_Set(rdpContext* context, rdpPointer* pointer)
 	const jsize nPixels = (jsize)(pointer->width * pointer->height);
 
 	JNIEnv* env = nullptr;
-	jboolean attached = jni_attach_thread(&env);
+	jintArray pixels = nullptr;
+	const jboolean attached = jni_attach_thread(&env);
 
 	if (!env || !gJavaActivityClass || !gOnPointerSetMethod)
 		goto done;
 
-	jintArray pixels = (*env)->NewIntArray(env, nPixels);
-	if (!pixels)
+	pixels = (*env)->NewIntArray(env, nPixels);
+	if (!pixels || (*env)->ExceptionCheck(env))
 		goto done;
 
 	(*env)->SetIntArrayRegion(env, pixels, 0, nPixels, (const jint*)ptr->data);
+	if ((*env)->ExceptionCheck(env))
+		goto done;
+
 	(*env)->CallStaticVoidMethod(env, gJavaActivityClass, gOnPointerSetMethod,
 	                             (jlong)context->instance, pixels, (jint)pointer->width,
 	                             (jint)pointer->height, (jint)pointer->xPos, (jint)pointer->yPos);
-	(*env)->DeleteLocalRef(env, pixels);
-	if ((*env)->ExceptionCheck(env))
-	{
-		WLog_ERR(TAG, "Java exception in OnPointerSet");
-		(*env)->ExceptionClear(env);
-	}
 done:
-	if (attached)
+	if (env)
+	{
+		if ((*env)->ExceptionCheck(env))
+		{
+			WLog_ERR(TAG, "Java exception in OnPointerSet");
+			(*env)->ExceptionClear(env);
+		}
+		if (pixels)
+			(*env)->DeleteLocalRef(env, pixels);
+	}
+	if (attached == JNI_TRUE)
 		jni_detach_thread();
 
 	return TRUE;
@@ -418,7 +407,7 @@ static BOOL android_Pointer_SetNull(rdpContext* context)
 {
 	WINPR_ASSERT(context);
 
-	freerdp_callback("OnPointerSetNull", "(J)V", (jlong)context->instance);
+	freerdp_callback_id(ANDROID_CB_ON_POINTER_SET_NULL, (jlong)context->instance);
 	return TRUE;
 }
 
@@ -426,88 +415,8 @@ static BOOL android_Pointer_SetDefault(rdpContext* context)
 {
 	WINPR_ASSERT(context);
 
-	freerdp_callback("OnPointerSetDefault", "(J)V", (jlong)context->instance);
+	freerdp_callback_id(ANDROID_CB_ON_POINTER_SET_DEFAULT, (jlong)context->instance);
 	return TRUE;
-}
-
-static UINT android_UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurface* surface)
-{
-	if (!context || !surface || !surface->data)
-		return CHANNEL_RC_OK;
-
-	rdpGdi* gdi = (rdpGdi*)context->custom;
-	if (!gdi || !gdi->context || !gdi->context->instance)
-		return CHANNEL_RC_OK;
-
-	if (!gJavaActivityClass || !gOnRailWindowUpdateMethod)
-		return CHANNEL_RC_OK;
-
-	UINT32 width = surface->mappedWidth ? surface->mappedWidth : surface->width;
-	if (width > surface->width)
-		width = surface->width;
-
-	UINT32 height = surface->mappedHeight ? surface->mappedHeight : surface->height;
-	if (height > surface->height)
-		height = surface->height;
-
-	if (!android_framebuffer_dimensions_safe(width, height))
-	{
-		WLog_WARN(TAG, "RAIL surface rejected: unsafe dimensions %" PRIu32 "x%" PRIu32, width,
-		          height);
-		return CHANNEL_RC_OK;
-	}
-
-	JNIEnv* env = nullptr;
-	jintArray pixels = nullptr;
-	const jboolean attached = jni_attach_thread(&env);
-	if (!env)
-		goto done;
-
-	const jsize nPixels = (jsize)((UINT64)width * height);
-	pixels = (*env)->NewIntArray(env, nPixels);
-	if (!pixels || (*env)->ExceptionCheck(env))
-		goto done;
-
-	jint* dst = (*env)->GetIntArrayElements(env, pixels, nullptr);
-	if (!dst || (*env)->ExceptionCheck(env))
-		goto done;
-
-	const BOOL rc = freerdp_image_copy((BYTE*)dst, surface->format, width * 4ull, 0, 0, width,
-	                                   height, surface->data, surface->format,
-	                                   surface->scanline, 0, 0, nullptr, FREERDP_FLIP_NONE);
-	if (rc)
-	{
-		/* Force coloured pixels opaque (ARGB_8888 would otherwise blend the active window's
-		 * frame away), but keep transparent black so menu corners/shadows stay see-through. */
-		const size_t total = (size_t)width * height;
-		for (size_t i = 0; i < total; i++)
-		{
-			const UINT32 px = (UINT32)dst[i];
-			if ((px & 0x00FFFFFFu) != 0)
-				dst[i] = (jint)(px | 0xFF000000u);
-		}
-	}
-	(*env)->ReleaseIntArrayElements(env, pixels, dst, rc ? 0 : JNI_ABORT);
-	if (!rc || (*env)->ExceptionCheck(env))
-		goto done;
-
-	freerdp* inst = gdi->context->instance;
-	(*env)->CallStaticVoidMethod(env, gJavaActivityClass, gOnRailWindowUpdateMethod, (jlong)inst,
-	                             (jlong)surface->windowId, (jint)width, (jint)height, pixels);
-done:
-	if (env)
-	{
-		if ((*env)->ExceptionCheck(env))
-		{
-			WLog_ERR(TAG, "Java exception in OnRailWindowUpdate");
-			(*env)->ExceptionClear(env);
-		}
-		if (pixels)
-			(*env)->DeleteLocalRef(env, pixels);
-	}
-	if (attached == JNI_TRUE)
-		jni_detach_thread();
-	return CHANNEL_RC_OK;
 }
 
 static BOOL android_register_pointer(rdpGraphics* graphics)
@@ -587,17 +496,17 @@ static BOOL android_post_connect(freerdp* instance)
 	if (!freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
 		WLog_WARN(TAG, "could not force-enable Unicode keyboard input");
 
-	freerdp_callback("OnSettingsChanged", "(JIII)V", (jlong)instance,
-	                 freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
-	                 freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
-	                 freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
-	freerdp_callback("OnConnectionSuccess", "(J)V", (jlong)instance);
+	freerdp_callback_id(ANDROID_CB_ON_SETTINGS_CHANGED, (jlong)instance,
+	                    freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+	                    freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
+	                    freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
+	freerdp_callback_id(ANDROID_CB_ON_CONNECTION_SUCCESS, (jlong)instance);
 	return TRUE;
 }
 
 static void android_post_disconnect(freerdp* instance)
 {
-	freerdp_callback("OnDisconnecting", "(J)V", (jlong)instance);
+	freerdp_callback_id(ANDROID_CB_ON_DISCONNECTING, (jlong)instance);
 	gdi_free(instance);
 }
 
@@ -613,7 +522,7 @@ static void android_post_final_disconnect(freerdp* instance)
 }
 
 static BOOL android_authenticate_int(freerdp* instance, char** username, char** password,
-                                     char** domain, const char* cb_name)
+                                     char** domain, android_jni_callback_id cbId)
 {
 	JNIEnv* env = nullptr;
 	jboolean attached = jni_attach_thread(&env);
@@ -630,11 +539,7 @@ static BOOL android_authenticate_int(freerdp* instance, char** username, char** 
 	jboolean res = JNI_FALSE;
 	if (jstr1 && jstr2 && jstr3 && !(*env)->ExceptionCheck(env))
 	{
-		res = freerdp_callback_bool_result(cb_name,
-		                                  "(JLjava/lang/StringBuilder;"
-		                                  "Ljava/lang/StringBuilder;"
-		                                  "Ljava/lang/StringBuilder;)Z",
-		                                  (jlong)instance, jstr1, jstr2, jstr3);
+		res = freerdp_callback_bool_id(cbId, (jlong)instance, jstr1, jstr2, jstr3);
 	}
 
 	if (res == JNI_TRUE)
@@ -682,12 +587,13 @@ static BOOL android_authenticate_ex(freerdp* instance, char** username, char** p
 		case AUTH_NLA:
 		case AUTH_TLS:
 		case AUTH_RDP:
-			return android_authenticate_int(instance, username, password, domain, "OnAuthenticate");
+			return android_authenticate_int(instance, username, password, domain,
+			                                ANDROID_CB_ON_AUTHENTICATE);
 		case GW_AUTH_HTTP:
 		case GW_AUTH_RDG:
 		case GW_AUTH_RPC:
 			return android_authenticate_int(instance, username, password, domain,
-			                                "OnGatewayAuthenticate");
+			                                ANDROID_CB_ON_GATEWAY_AUTHENTICATE);
 		default:
 			return FALSE;
 	}
@@ -710,11 +616,8 @@ static DWORD android_verify_certificate_ex(freerdp* instance, const char* host, 
 	jint res = 0;
 	if (jstr0 && jstr1 && jstr2 && jstr3 && jstr4 && !(*env)->ExceptionCheck(env))
 	{
-		res = freerdp_callback_int_result("OnVerifyCertificateEx",
-		                                  "(JLjava/lang/String;JLjava/lang/String;Ljava/lang/"
-		                                  "String;Ljava/lang/String;Ljava/lang/String;J)I",
-		                                  (jlong)instance, jstr0, (jlong)port, jstr1, jstr2, jstr3,
-		                                  jstr4, (jlong)flags);
+		res = freerdp_callback_int_id(ANDROID_CB_ON_VERIFY_CERTIFICATE_EX, (jlong)instance, jstr0,
+		                              (jlong)port, jstr1, jstr2, jstr3, jstr4, (jlong)flags);
 	}
 	if ((*env)->ExceptionCheck(env))
 		(*env)->ExceptionClear(env);
@@ -761,13 +664,9 @@ static DWORD android_verify_changed_certificate_ex(freerdp* instance, const char
 		valid = valid && refs[x] != nullptr;
 	if (valid)
 	{
-		res = freerdp_callback_int_result(
-		    "OnVerifyChangedCertificateEx",
-		    "(JLjava/lang/String;JLjava/lang/String;Ljava/lang/"
-		    "String;Ljava/lang/String;Ljava/lang/String;"
-		    "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)I",
-		    (jlong)instance, refs[0], (jlong)port, refs[1], refs[2], refs[3], refs[4], refs[5],
-		    refs[6], refs[7], (jlong)flags);
+		res = freerdp_callback_int_id(ANDROID_CB_ON_VERIFY_CHANGED_CERTIFICATE_EX, (jlong)instance,
+		                              refs[0], (jlong)port, refs[1], refs[2], refs[3], refs[4],
+		                              refs[5], refs[6], refs[7], (jlong)flags);
 	}
 	if ((*env)->ExceptionCheck(env))
 		(*env)->ExceptionClear(env);
@@ -796,13 +695,13 @@ static SSIZE_T android_retry_dialog(freerdp* instance, const char* what, size_t 
 	if ((delay < 0) || (strcmp(what, "connection") != 0))
 		return delay;
 
-	if (delay > ANDROID_RECONNECT_MAX_DELAY_MS)
-		delay = ANDROID_RECONNECT_MAX_DELAY_MS;
-
-	if (afc->foregroundEvent && WaitForSingleObject(afc->foregroundEvent, INFINITE) != WAIT_OBJECT_0)
-		return -1;
 	if (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_CANCELLED)
 		return -1;
+
+	if (afc->udpDowngradeSingleAttempt)
+		delay = 0;
+	else if (delay > ANDROID_RECONNECT_MAX_DELAY_MS)
+		delay = ANDROID_RECONNECT_MAX_DELAY_MS;
 
 	return delay;
 }
@@ -840,6 +739,89 @@ static int android_verify_x509_certificate(freerdp* instance, const BYTE* data, 
 	return (int)result;
 }
 
+static BOOL android_multitransport_ended_connection(const rdpContext* context)
+{
+	if (!context || !context->rdp)
+		return FALSE;
+
+	INT64 values[ANDROID_TRANSPORT_SNAPSHOT_FIELDS] = { 0 };
+	if (!freerdp_get_transport_snapshot(context->rdp, values, ARRAYSIZE(values)))
+		return FALSE;
+	if (values[0] != ANDROID_TRANSPORT_SNAPSHOT_VERSION)
+		return FALSE;
+
+	return (values[ANDROID_TRANSPORT_SNAPSHOT_FLAGS_INDEX] &
+	        ANDROID_TRANSPORT_FLAG_RECONNECT_REQUESTED) != 0;
+}
+
+static BOOL android_auto_reconnect(freerdp* instance, BOOL* udpDowngradeAttempted)
+{
+	WINPR_ASSERT(instance);
+	WINPR_ASSERT(instance->context);
+	WINPR_ASSERT(udpDowngradeAttempted);
+
+	rdpContext* context = instance->context;
+	androidContext* afc = (androidContext*)context;
+	rdpSettings* settings = context->settings;
+	if (!settings)
+		return FALSE;
+
+	BOOL temporaryOverride = FALSE;
+	BOOL origAutoReconnect = FALSE;
+	UINT32 origMaxRetries = 0;
+
+	if (!*udpDowngradeAttempted && android_multitransport_ended_connection(context) &&
+	    !freerdp_shall_disconnect_context(context) &&
+	    freerdp_get_last_error(context) != FREERDP_ERROR_CONNECT_CANCELLED)
+	{
+		*udpDowngradeAttempted = TRUE;
+		origAutoReconnect = freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled);
+		origMaxRetries = freerdp_settings_get_uint32(settings, FreeRDP_AutoReconnectMaxRetries);
+
+		/* Active RDP-UDP failed after Soft-Sync: allow a single TCP-only Auto-Reconnect Cookie
+		 * downgrade attempt even when general auto-reconnect is disabled, then restore the
+		 * caller's settings immediately afterward so later disconnects obey autoReconnect=false. */
+		if (!origAutoReconnect || origMaxRetries == 0)
+		{
+			if (freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled, TRUE) &&
+			    freerdp_settings_set_uint32(settings, FreeRDP_AutoReconnectMaxRetries, 1))
+			{
+				temporaryOverride = TRUE;
+				afc->udpDowngradeSingleAttempt = TRUE;
+				WLog_INFO(TAG,
+				          "active RDP-UDP failed with autoReconnect disabled; attempting single "
+				          "TCP-only cookie reconnect");
+			}
+			else
+			{
+				(void)freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled,
+				                                origAutoReconnect);
+				(void)freerdp_settings_set_uint32(settings, FreeRDP_AutoReconnectMaxRetries,
+				                                  origMaxRetries);
+			}
+		}
+	}
+
+	const BOOL reconnected = client_auto_reconnect(instance);
+
+	if (temporaryOverride)
+	{
+		afc->udpDowngradeSingleAttempt = FALSE;
+		/* Re-fetch context->settings: a broker redirect inside freerdp_reconnect() may replace the
+		 * active settings clone from originalSettings. */
+		rdpSettings* currentSettings = context->settings;
+		if (currentSettings)
+		{
+			(void)freerdp_settings_set_bool(currentSettings, FreeRDP_AutoReconnectionEnabled,
+			                                origAutoReconnect);
+			(void)freerdp_settings_set_uint32(currentSettings, FreeRDP_AutoReconnectMaxRetries,
+			                                  origMaxRetries);
+		}
+	}
+
+	return reconnected;
+}
+
 static int android_freerdp_run(freerdp* instance)
 {
 	WINPR_ASSERT(instance);
@@ -847,6 +829,7 @@ static int android_freerdp_run(freerdp* instance)
 	DWORD status = CHANNEL_RC_OK;
 	HANDLE handles[MAXIMUM_WAIT_OBJECTS];
 	HANDLE inputEvent = nullptr;
+	BOOL udpDowngradeAttempted = FALSE;
 	rdpContext* context = instance->context;
 	WINPR_ASSERT(context);
 
@@ -886,7 +869,7 @@ static int android_freerdp_run(freerdp* instance)
 
 		if (!freerdp_check_event_handles(context))
 		{
-			if (!client_auto_reconnect(instance))
+			if (!android_auto_reconnect(instance, &udpDowngradeAttempted))
 			{
 				if (freerdp_shall_disconnect_context(context) &&
 				    freerdp_get_last_error(context) == FREERDP_ERROR_CONNECT_CANCELLED)
@@ -940,6 +923,12 @@ static DWORD WINAPI android_thread_func(LPVOID param)
 	WINPR_ASSERT(instance);
 	WINPR_ASSERT(instance->context);
 
+	/* Attach the native worker thread to the JVM once for the lifetime of the session so hot
+	 * callbacks (OnGraphicsUpdate, pointer updates, clipboard) hit GetEnv instead of per-frame
+	 * AttachCurrentThread/DetachCurrentThread. Detach only if this frame attached it. */
+	JNIEnv* threadEnv = nullptr;
+	const jboolean jniAttached = jni_attach_thread(&threadEnv);
+
 	if (freerdp_client_start(instance->context) != CHANNEL_RC_OK)
 		goto fail;
 
@@ -984,11 +973,13 @@ fail:
 	WLog_DBG(TAG, "Session ended with %08" PRIX32 "", status);
 
 	if (status == CHANNEL_RC_OK)
-		freerdp_callback("OnDisconnected", "(J)V", (jlong)instance);
+		freerdp_callback_id(ANDROID_CB_ON_DISCONNECTED, (jlong)instance);
 	else
-		freerdp_callback("OnConnectionFailure", "(J)V", (jlong)instance);
+		freerdp_callback_id(ANDROID_CB_ON_CONNECTION_FAILURE, (jlong)instance);
 
 	WLog_DBG(TAG, "Quit.");
+	if (jniAttached == JNI_TRUE)
+		jni_detach_thread();
 	ExitThread(status);
 	return status;
 }
@@ -1030,13 +1021,9 @@ static BOOL android_client_new(freerdp* instance, rdpContext* context)
 {
 	WINPR_ASSERT(instance);
 	WINPR_ASSERT(context);
+	WINPR_UNUSED(context);
 
 	if (!android_event_queue_init(instance))
-		return FALSE;
-
-	androidContext* afc = (androidContext*)context;
-	afc->foregroundEvent = CreateEvent(nullptr, TRUE, TRUE, nullptr);
-	if (!afc->foregroundEvent)
 		return FALSE;
 
 	instance->PreConnect = android_pre_connect;
@@ -1056,10 +1043,6 @@ static void android_client_free(freerdp* instance, rdpContext* context)
 {
 	if (!context)
 		return;
-
-	androidContext* afc = (androidContext*)context;
-	if (afc->foregroundEvent && !CloseHandle(afc->foregroundEvent))
-		WLog_WARN(TAG, "CloseHandle failed");
 
 	android_event_queue_uninit(instance);
 }
@@ -1083,7 +1066,12 @@ static int RdpClientEntry(RDP_CLIENT_ENTRY_POINTS* pEntryPoints)
 }
 
 static pthread_mutex_t gHomeEnvLock = PTHREAD_MUTEX_INITIALIZER;
-static BOOL gHomeEnvInitialized = FALSE;
+static LONG volatile gHomeEnvInitialized = 0;
+
+static BOOL android_is_home_env_initialized(void)
+{
+	return InterlockedCompareExchange(&gHomeEnvInitialized, 0, 0) != 0;
+}
 
 static BOOL android_ensure_home_env(const char* homeDir)
 {
@@ -1091,7 +1079,7 @@ static BOOL android_ensure_home_env(const char* homeDir)
 		return FALSE;
 
 	pthread_mutex_lock(&gHomeEnvLock);
-	if (gHomeEnvInitialized)
+	if (android_is_home_env_initialized())
 	{
 		pthread_mutex_unlock(&gHomeEnvLock);
 		return TRUE;
@@ -1100,7 +1088,7 @@ static BOOL android_ensure_home_env(const char* homeDir)
 	const char* existing = getenv("HOME");
 	if (existing && strcmp(existing, homeDir) == 0)
 	{
-		gHomeEnvInitialized = TRUE;
+		(void)InterlockedExchange(&gHomeEnvInitialized, 1);
 		pthread_mutex_unlock(&gHomeEnvLock);
 		return TRUE;
 	}
@@ -1108,7 +1096,7 @@ static BOOL android_ensure_home_env(const char* homeDir)
 	const int rc = setenv("HOME", homeDir, 1);
 	if (rc == 0)
 	{
-		gHomeEnvInitialized = TRUE;
+		(void)InterlockedExchange(&gHomeEnvInitialized, 1);
 	}
 	else
 	{
@@ -1141,59 +1129,62 @@ JNIEXPORT jlong JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp
 	setenv("CPUPROFILE_FREQUENCY", "200", 1);
 	monstartup("libfreerdp-android.so");
 #endif
-	contextClass = (*env)->FindClass(env, JAVA_CONTEXT_CLASS);
-	fileClass = (*env)->FindClass(env, JAVA_FILE_CLASS);
-
-	if (!contextClass || !fileClass)
+	if (!android_is_home_env_initialized())
 	{
-		WLog_FATAL(TAG, "Failed to load class references %s=%p, %s=%p", JAVA_CONTEXT_CLASS,
-		           (void*)contextClass, JAVA_FILE_CLASS, (void*)fileClass);
-		goto fail;
+		contextClass = (*env)->FindClass(env, JAVA_CONTEXT_CLASS);
+		fileClass = (*env)->FindClass(env, JAVA_FILE_CLASS);
+
+		if (!contextClass || !fileClass)
+		{
+			WLog_FATAL(TAG, "Failed to load class references %s=%p, %s=%p", JAVA_CONTEXT_CLASS,
+			           (void*)contextClass, JAVA_FILE_CLASS, (void*)fileClass);
+			goto fail;
+		}
+
+		getFilesDirID =
+		    (*env)->GetMethodID(env, contextClass, "getFilesDir", "()L" JAVA_FILE_CLASS ";");
+
+		if (!getFilesDirID)
+		{
+			WLog_FATAL(TAG, "Failed to find method ID getFilesDir ()L" JAVA_FILE_CLASS ";");
+			goto fail;
+		}
+
+		getAbsolutePathID =
+		    (*env)->GetMethodID(env, fileClass, "getAbsolutePath", "()Ljava/lang/String;");
+
+		if (!getAbsolutePathID)
+		{
+			WLog_FATAL(TAG, "Failed to find method ID getAbsolutePath ()Ljava/lang/String;");
+			goto fail;
+		}
+
+		filesDirObj = (*env)->CallObjectMethod(env, context, getFilesDirID);
+
+		if (!filesDirObj || (*env)->ExceptionCheck(env))
+		{
+			WLog_FATAL(TAG, "Failed to call getFilesDir");
+			goto fail;
+		}
+
+		path = (*env)->CallObjectMethod(env, filesDirObj, getAbsolutePathID);
+
+		if (!path || (*env)->ExceptionCheck(env))
+		{
+			WLog_FATAL(TAG, "Failed to call getAbsolutePath");
+			goto fail;
+		}
+
+		envStr = jniStringToUtf8(env, path, nullptr);
+		if (!envStr)
+		{
+			WLog_FATAL(TAG, "Failed to convert files directory to UTF-8");
+			goto fail;
+		}
+
+		if (!android_ensure_home_env(envStr))
+			goto fail;
 	}
-
-	getFilesDirID =
-	    (*env)->GetMethodID(env, contextClass, "getFilesDir", "()L" JAVA_FILE_CLASS ";");
-
-	if (!getFilesDirID)
-	{
-		WLog_FATAL(TAG, "Failed to find method ID getFilesDir ()L" JAVA_FILE_CLASS ";");
-		goto fail;
-	}
-
-	getAbsolutePathID =
-	    (*env)->GetMethodID(env, fileClass, "getAbsolutePath", "()Ljava/lang/String;");
-
-	if (!getAbsolutePathID)
-	{
-		WLog_FATAL(TAG, "Failed to find method ID getAbsolutePath ()Ljava/lang/String;");
-		goto fail;
-	}
-
-	filesDirObj = (*env)->CallObjectMethod(env, context, getFilesDirID);
-
-	if (!filesDirObj || (*env)->ExceptionCheck(env))
-	{
-		WLog_FATAL(TAG, "Failed to call getFilesDir");
-		goto fail;
-	}
-
-	path = (*env)->CallObjectMethod(env, filesDirObj, getAbsolutePathID);
-
-	if (!path || (*env)->ExceptionCheck(env))
-	{
-		WLog_FATAL(TAG, "Failed to call getAbsolutePath");
-		goto fail;
-	}
-
-	envStr = jniStringToUtf8(env, path, nullptr);
-	if (!envStr)
-	{
-		WLog_FATAL(TAG, "Failed to convert files directory to UTF-8");
-		goto fail;
-	}
-
-	if (!android_ensure_home_env(envStr))
-		goto fail;
 
 	RdpClientEntry(&clientEntryPoints);
 	ctx = freerdp_client_context_new(&clientEntryPoints);
@@ -1266,20 +1257,6 @@ JNIEXPORT void JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_
 #if defined(WITH_GPROF)
 	moncleanup();
 #endif
-}
-
-JNIEXPORT void JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1set_1foreground(
-    JNIEnv* env, jclass cls, jlong instance, jboolean foreground)
-{
-	freerdp* inst = (freerdp*)instance;
-
-	if (inst && inst->context)
-	{
-		androidContext* afc = (androidContext*)inst->context;
-		if (afc->foregroundEvent &&
-		    !(foreground ? SetEvent(afc->foregroundEvent) : ResetEvent(afc->foregroundEvent)))
-			WLog_WARN(TAG, "failed to update the foreground event");
-	}
 }
 
 JNIEXPORT jstring JNICALL
@@ -1406,23 +1383,11 @@ JNIEXPORT jboolean JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_free
 	/* Abort a handshake before queueing the normal event: before the main loop starts there is no
 	 * consumer for the Android event handle, so event-only cancellation can hang indefinitely. */
 	const BOOL aborted = freerdp_abort_connect_context(inst->context);
-	ANDROID_EVENT* event = (ANDROID_EVENT*)android_event_disconnect_new();
+	const ANDROID_EVENT_SLOT event = android_event_disconnect_new();
+	const BOOL queued = android_push_event(inst, &event);
 
-	if (!event)
-		return aborted ? JNI_TRUE : JNI_FALSE;
-
-	BOOL queued = TRUE;
-	if (!android_push_event(inst, event))
-	{
-		android_event_free((ANDROID_EVENT*)event);
-		queued = FALSE;
-	}
-
-	/* The abort keeps an existing error, so force the cancel and wake any held reconnect. */
+	/* The abort keeps an existing error, so force the cancel. */
 	freerdp_set_last_error_log(inst->context, FREERDP_ERROR_CONNECT_CANCELLED);
-	androidContext* ctx = (androidContext*)inst->context;
-	if (ctx->foregroundEvent && !SetEvent(ctx->foregroundEvent))
-		WLog_WARN(TAG, "SetEvent failed");
 
 	return (aborted || queued) ? JNI_TRUE : JNI_FALSE;
 }
@@ -1518,7 +1483,6 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1key_1event(JNIEn
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
 	DWORD scancode;
-	ANDROID_EVENT* event;
 	freerdp* inst = (freerdp*)instance;
 	if (!inst || !inst->context || keycode < 0 || keycode > 0x1FF)
 		return JNI_FALSE;
@@ -1527,16 +1491,10 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1key_1event(JNIEn
 		return JNI_FALSE;
 	int flags = (down == JNI_TRUE) ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
 	flags |= (scancode & KBDEXT) ? KBD_FLAGS_EXTENDED : 0;
-	event = (ANDROID_EVENT*)android_event_key_new(flags, scancode & 0xFF);
+	const ANDROID_EVENT_SLOT event = android_event_key_new(flags, (UINT16)(scancode & 0xFFu));
 
-	if (!event)
+	if (!android_push_event(inst, &event))
 		return JNI_FALSE;
-
-	if (!android_push_event(inst, event))
-	{
-		android_event_free(event);
-		return JNI_FALSE;
-	}
 
 	WLog_DBG(TAG, "keyboard event queued");
 	return JNI_TRUE;
@@ -1548,67 +1506,16 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1unicodekey_1even
 {
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
-	ANDROID_EVENT* event;
 	freerdp* inst = (freerdp*)instance;
 	if (!inst || !inst->context || keycode < 0 || keycode > UINT16_MAX)
 		return JNI_FALSE;
-	UINT16 flags = (down == JNI_TRUE) ? 0 : KBD_FLAGS_RELEASE;
-	event = (ANDROID_EVENT*)android_event_unicodekey_new(flags, keycode);
+	const UINT16 flags = (down == JNI_TRUE) ? 0 : KBD_FLAGS_RELEASE;
+	const ANDROID_EVENT_SLOT event = android_event_unicodekey_new(flags, (UINT16)keycode);
 
-	if (!event)
+	if (!android_push_event(inst, &event))
 		return JNI_FALSE;
-
-	if (!android_push_event(inst, event))
-	{
-		android_event_free(event);
-		return JNI_FALSE;
-	}
 
 	WLog_DBG(TAG, "unicode keyboard event queued");
-	return JNI_TRUE;
-}
-
-/* Leaves the choice between the character and the key's scancode to
- * freerdp_client_send_key_as_unicode, as the X11 and SDL clients do. */
-JNIEXPORT jboolean JNICALL
-Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1key_1as_1unicode_1event(
-    JNIEnv* env, jclass cls, jlong instance, jint keycode, jstring text, jint modmask,
-    jboolean down)
-{
-	/* LibFreeRDP.KBD_MOD_* in Java mirror these values. */
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_LSHIFT == 0x01);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_RSHIFT == 0x02);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_LMENU == 0x04);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_RMENU == 0x08);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_LCONTROL == 0x10);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_RCONTROL == 0x20);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_LWIN == 0x40);
-	WINPR_STATIC_ASSERT(FREERDP_CLIENT_KBD_MOD_RWIN == 0x80);
-
-	freerdp* inst = (freerdp*)instance;
-	const DWORD scancode = GetVirtualScanCodeFromVirtualKeyCode((DWORD)keycode, 4);
-	const UINT16 flags = (down == JNI_TRUE) ? 0 : KBD_FLAGS_RELEASE;
-	const jsize len = text ? (*env)->GetStringLength(env, text) : 0;
-	const jchar* chars = (len > 0) ? (*env)->GetStringChars(env, text, nullptr) : nullptr;
-	ANDROID_EVENT* event = (ANDROID_EVENT*)android_event_key_as_unicode_new(
-	    flags, scancode, (const WCHAR*)chars, chars ? (size_t)len : 0, modmask);
-
-	if (chars)
-		(*env)->ReleaseStringChars(env, text, chars);
-
-	if (!event)
-		return JNI_FALSE;
-
-	if (!android_push_event(inst, event))
-	{
-		android_event_free(event);
-		return JNI_FALSE;
-	}
-
-	WLog_DBG(TAG,
-	         "send_key_as_unicode_event: %" PRIu32 ", %" PRId32 " UTF-16 units, 0x%02" PRIX32
-	         ", %d",
-	         scancode, (INT32)len, (UINT32)modmask, flags);
 	return JNI_TRUE;
 }
 
@@ -1635,21 +1542,15 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1cursor_1event(
 {
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
-	ANDROID_EVENT* event;
 	freerdp* inst = (freerdp*)instance;
 	if (!inst || !inst->context || x < 0 || x > UINT16_MAX || y < 0 || y > UINT16_MAX ||
 	    flags < 0 || flags > UINT16_MAX)
 		return JNI_FALSE;
-	event = (ANDROID_EVENT*)android_event_cursor_new(flags, x, y);
+	const ANDROID_EVENT_SLOT event =
+	    android_event_cursor_new((UINT16)flags, (UINT16)x, (UINT16)y);
 
-	if (!event)
+	if (!android_push_event(inst, &event))
 		return JNI_FALSE;
-
-	if (!android_push_event(inst, event))
-	{
-		android_event_free(event);
-		return JNI_FALSE;
-	}
 
 	WLog_DBG(TAG, "send_cursor_event: (%d, %d), %d", x, y, flags);
 	return JNI_TRUE;
@@ -1658,12 +1559,12 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1cursor_1event(
 static jboolean android_push_clipboard_event(freerdp* inst, const void* data, size_t data_length,
                                              const char* mimeType)
 {
-	ANDROID_EVENT* event = (ANDROID_EVENT*)android_event_clipboard_new(data, data_length, mimeType);
-	if (!event)
+	ANDROID_EVENT_SLOT event = WINPR_C_ARRAY_INIT;
+	if (!android_event_clipboard_init(&event, data, data_length, mimeType))
 		return JNI_FALSE;
-	if (!android_push_event(inst, event))
+	if (!android_push_event(inst, &event))
 	{
-		android_event_free(event);
+		android_event_slot_clear(&event);
 		return JNI_FALSE;
 	}
 	return JNI_TRUE;
@@ -1699,45 +1600,6 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1clipboard_1data(
 	return ret;
 }
 
-static BOOL android_is_image_mime_supported(const char* mimeType)
-{
-	if (!mimeType)
-		return FALSE;
-	if (strcmp(mimeType, "image/png") == 0)
-		return winpr_image_format_is_supported(WINPR_IMAGE_PNG);
-	if (strcmp(mimeType, "image/jpeg") == 0 || strcmp(mimeType, "image/jpg") == 0)
-		return winpr_image_format_is_supported(WINPR_IMAGE_JPEG);
-	if (strcmp(mimeType, "image/webp") == 0)
-		return winpr_image_format_is_supported(WINPR_IMAGE_WEBP);
-	return FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1clipboard_1image_1data(
-    JNIEnv* env, jclass cls, jlong instance, jbyteArray jdata, jstring jmimeType)
-{
-	WINPR_UNUSED(cls);
-	freerdp* inst = (freerdp*)instance;
-	if (!env || !inst || !inst->context || !jdata || !jmimeType)
-		return JNI_FALSE;
-
-	const jsize data_length = (*env)->GetArrayLength(env, jdata);
-	if (data_length <= 0 || (size_t)data_length > ANDROID_CLIPBOARD_MAX_UTF8_BYTES)
-		return JNI_FALSE;
-	jbyte* data = (*env)->GetByteArrayElements(env, jdata, nullptr);
-	char* mimeType = jniStringToUtf8(env, jmimeType, nullptr);
-	jboolean ret = JNI_FALSE;
-	if (data && android_is_image_mime_supported(mimeType))
-		ret = android_push_clipboard_event(inst, data, (size_t)data_length, mimeType);
-
-	free(mimeType);
-	if (data)
-		(*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
-	if ((*env)->ExceptionCheck(env))
-		(*env)->ExceptionClear(env);
-	return ret;
-}
-
 JNIEXPORT jboolean JNICALL
 Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1monitor_1layout(
     JNIEnv* env, jclass cls, jlong instance, jint width, jint height)
@@ -1753,15 +1615,10 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1monitor_1layout(
 	if (!android_disp_is_ready(afc))
 		return JNI_FALSE;
 
-	ANDROID_EVENT_MONITOR_LAYOUT* event =
+	const ANDROID_EVENT_SLOT event =
 	    android_event_monitor_layout_new((UINT32)width, (UINT32)height);
-	if (!event)
+	if (!android_push_event(inst, &event))
 		return JNI_FALSE;
-	if (!android_push_event(inst, (ANDROID_EVENT*)event))
-	{
-		android_event_free((ANDROID_EVENT*)event);
-		return JNI_FALSE;
-	}
 
 	/* TRUE means the display channel was ready at enqueue time and the worker queue accepted the
 	 * request. SessionViewModel still waits for OnGraphicsResize before considering it delivered. */
@@ -1773,7 +1630,6 @@ JNIEXPORT jboolean JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_free
 {
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
-	ANDROID_EVENT* event;
 	freerdp* inst = (freerdp*)instance;
 	if (!inst || !inst->context || contactId < 0 || contactId > 9 || x < 0 || y < 0 ||
 	    x >= (jint)ANDROID_FRAMEBUFFER_MAX_DIMENSION ||
@@ -1781,16 +1637,10 @@ JNIEXPORT jboolean JNICALL Java_com_freerdp_freerdpcore_services_LibFreeRDP_free
 	    (action != ANDROID_TOUCH_DOWN && action != ANDROID_TOUCH_MOVE &&
 	     action != ANDROID_TOUCH_UP))
 		return JNI_FALSE;
-	event = (ANDROID_EVENT*)android_event_touch_new(contactId, x, y, action);
+	const ANDROID_EVENT_SLOT event = android_event_touch_new(contactId, x, y, action);
 
-	if (!event)
+	if (!android_push_event(inst, &event))
 		return JNI_FALSE;
-
-	if (!android_push_event(inst, event))
-	{
-		android_event_free(event);
-		return JNI_FALSE;
-	}
 
 	WLog_DBG(TAG, "send_touch: id=%d (%d, %d) action=%d", contactId, x, y, action);
 	return JNI_TRUE;
@@ -1805,7 +1655,7 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1get_1transport_1snapsh
 	if (!env || !inst || !inst->context)
 		return nullptr;
 
-	INT64 values[36] = { 0 };
+	INT64 values[ANDROID_TRANSPORT_SNAPSHOT_FIELDS] = { 0 };
 	(void)freerdp_get_transport_snapshot(inst->context->rdp, values, ARRAYSIZE(values));
 	jlongArray result = (*env)->NewLongArray(env, ARRAYSIZE(values));
 	if (!result)
@@ -1824,21 +1674,13 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1get_1jni_1version(JNIE
 JNIEXPORT jboolean JNICALL
 Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1has_1h264(JNIEnv* env, jclass cls)
 {
+	WINPR_UNUSED(env);
+	WINPR_UNUSED(cls);
 	H264_CONTEXT* ctx = h264_context_new(FALSE);
 	if (!ctx)
 		return JNI_FALSE;
 	h264_context_free(ctx);
 	return JNI_TRUE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1has_1camera_1redirection(JNIEnv* env,
-                                                                                   jclass cls)
-{
-	return freerdp_video_conversion_supported(FREERDP_VIDEO_FORMAT_NV12,
-	                                          FREERDP_VIDEO_FORMAT_YUV420P)
-	           ? JNI_TRUE
-	           : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -1848,24 +1690,9 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1get_1version(JNIEnv* e
 	return jniNewStringUTF(env, freerdp_get_version_string(), -1);
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1get_1build_1revision(JNIEnv* env,
-                                                                               jclass cls)
-{
-	WINPR_UNUSED(cls);
-	return jniNewStringUTF(env, freerdp_get_build_revision(), -1);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1get_1build_1config(JNIEnv* env,
-                                                                             jclass cls)
-{
-	WINPR_UNUSED(cls);
-	return jniNewStringUTF(env, freerdp_get_build_config(), -1);
-}
-
 jint JNI_OnLoad(JavaVM* vm, void* reserved)
 {
+	WINPR_UNUSED(reserved);
 	JNIEnv* env;
 	setlocale(LC_ALL, "");
 	WLog_DBG(TAG, "Setting up JNI environment...");
@@ -1902,37 +1729,31 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved)
 			(*env)->ExceptionClear(env);
 		return JNI_ERR;
 	}
-	gOnPointerSetMethod =
-	    (*env)->GetStaticMethodID(env, gJavaActivityClass, "OnPointerSet", "(J[IIIII)V");
-	if (!gOnPointerSetMethod)
-	{
-		WLog_FATAL(TAG, "required OnPointerSet callback not found");
-		if ((*env)->ExceptionCheck(env))
-			(*env)->ExceptionClear(env);
-		(*env)->DeleteGlobalRef(env, gJavaActivityClass);
-		gJavaActivityClass = nullptr;
-		return JNI_ERR;
-	}
-	gOnRailWindowUpdateMethod =
-	    (*env)->GetStaticMethodID(env, gJavaActivityClass, "OnRailWindowUpdate", "(JJII[I)V");
-	if (!gOnRailWindowUpdateMethod)
-	{
-		(*env)->ExceptionClear(env);
-		WLog_WARN(TAG, "OnRailWindowUpdate method not found, RAIL window display disabled");
-	}
-	g_JavaVm = vm;
-	const jint result = init_callback_environment(vm, env);
+
+	const jint result = init_callback_environment(vm, env, gJavaActivityClass);
 	if (result == JNI_ERR)
 	{
 		(*env)->DeleteGlobalRef(env, gJavaActivityClass);
 		gJavaActivityClass = nullptr;
-		g_JavaVm = nullptr;
+		return JNI_ERR;
 	}
+
+	gOnPointerSetMethod = freerdp_callback_get_method(ANDROID_CB_ON_POINTER_SET);
+	if (!gOnPointerSetMethod)
+	{
+		WLog_FATAL(TAG, "required OnPointerSet callback not found");
+		uninit_callback_environment(env);
+		(*env)->DeleteGlobalRef(env, gJavaActivityClass);
+		gJavaActivityClass = nullptr;
+		return JNI_ERR;
+	}
+
 	return result;
 }
 
 void JNICALL JNI_OnUnload(JavaVM* vm, void* reserved)
 {
+	WINPR_UNUSED(reserved);
 	JNIEnv* env;
 	WLog_DBG(TAG, "Tearing down JNI environment...");
 
@@ -1942,11 +1763,9 @@ void JNICALL JNI_OnUnload(JavaVM* vm, void* reserved)
 		return;
 	}
 
+	uninit_callback_environment(env);
 	if (gJavaActivityClass)
 		(*env)->DeleteGlobalRef(env, gJavaActivityClass);
 	gJavaActivityClass = nullptr;
 	gOnPointerSetMethod = nullptr;
-	gOnRailWindowUpdateMethod = nullptr;
-	uninit_callback_environment(env);
-	g_JavaVm = nullptr;
 }

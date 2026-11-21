@@ -104,10 +104,6 @@ FREERDP_API BOOL multitransport_send_dvc_data_pinned(rdpMultitransport* multi, U
                                                      const BYTE* data, size_t length);
 
 WINPR_ATTR_NODISCARD
-FREERDP_API BOOL multitransport_send_dvc_data(rdpMultitransport* multi, UINT32 channelId,
-                                              const BYTE* data, size_t length, BOOL* routed);
-
-WINPR_ATTR_NODISCARD
 FREERDP_API BOOL multitransport_enqueue_static_vc_data(rdpMultitransport* multi,
                                                        UINT16 staticChannelId, const BYTE* data,
                                                        size_t length);
@@ -117,8 +113,6 @@ FREERDP_LOCAL void multitransport_sync_settings(rdpMultitransport* multi,
 
 FREERDP_LOCAL void multitransport_get_snapshot(const rdpMultitransport* multi,
                                                INT64 values[FREERDP_TRANSPORT_SNAPSHOT_FIELDS]);
-
-FREERDP_LOCAL void multitransport_force_tcp_reconnect(rdpMultitransport* multi);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL multitransport_send_autodetect_response(rdpMultitransport* multi,
@@ -137,5 +131,6 @@ FREERDP_LOCAL rdpMultitransport* multitransport_new(rdpRdp* rdp, UINT16 protocol
 
 /* Deterministic unit test entry points. */
 FREERDP_API BOOL multitransport_test_soft_sync_and_state(void);
+FREERDP_API BOOL multitransport_test_adaptive_timer_and_delivery(void);
 
 #endif /* FREERDP_LIB_CORE_MULTITRANSPORT_H */

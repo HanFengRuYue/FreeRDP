@@ -17,10 +17,35 @@
 #include <stdarg.h>
 #include <freerdp/api.h>
 
-FREERDP_LOCAL jint init_callback_environment(JavaVM* vm, JNIEnv* env);
+typedef enum
+{
+	ANDROID_CB_ON_GRAPHICS_UPDATE = 0,
+	ANDROID_CB_ON_GRAPHICS_RESIZE,
+	ANDROID_CB_ON_SETTINGS_CHANGED,
+	ANDROID_CB_ON_PRE_CONNECT,
+	ANDROID_CB_ON_CONNECTION_SUCCESS,
+	ANDROID_CB_ON_CONNECTION_FAILURE,
+	ANDROID_CB_ON_DISCONNECTING,
+	ANDROID_CB_ON_DISCONNECTED,
+	ANDROID_CB_ON_POINTER_SET,
+	ANDROID_CB_ON_POINTER_SET_NULL,
+	ANDROID_CB_ON_POINTER_SET_DEFAULT,
+	ANDROID_CB_ON_REMOTE_CLIPBOARD_CHANGED,
+	ANDROID_CB_ON_AUTHENTICATE,
+	ANDROID_CB_ON_GATEWAY_AUTHENTICATE,
+	ANDROID_CB_ON_VERIFY_CERTIFICATE_EX,
+	ANDROID_CB_ON_VERIFY_CHANGED_CERTIFICATE_EX,
+	ANDROID_CB_COUNT
+} android_jni_callback_id;
+
+FREERDP_LOCAL jint init_callback_environment(JavaVM* vm, JNIEnv* env, jclass libFreeRDPClass);
 FREERDP_LOCAL void uninit_callback_environment(JNIEnv* env);
+FREERDP_LOCAL jmethodID freerdp_callback_get_method(android_jni_callback_id id);
 FREERDP_LOCAL jboolean jni_attach_thread(JNIEnv** env);
 FREERDP_LOCAL void jni_detach_thread(void);
+FREERDP_LOCAL void freerdp_callback_id(android_jni_callback_id id, ...);
+FREERDP_LOCAL jboolean freerdp_callback_bool_id(android_jni_callback_id id, ...);
+FREERDP_LOCAL jint freerdp_callback_int_id(android_jni_callback_id id, ...);
 FREERDP_LOCAL void freerdp_callback(const char* callback, const char* signature, ...);
 FREERDP_LOCAL jboolean freerdp_callback_bool_result(const char* callback, const char* signature,
                                                     ...);
