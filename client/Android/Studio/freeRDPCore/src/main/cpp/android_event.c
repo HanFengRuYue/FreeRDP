@@ -546,7 +546,7 @@ BOOL android_event_clipboard_init(ANDROID_EVENT_SLOT* slot, const void* data, si
 	ZeroMemory(slot, sizeof(*slot));
 
 	const BOOL isText =
-	    strcmp(mimeType, "text/plain") == 0 || strcmp(mimeType, "text/plain;charset=utf-8") == 0;
+	    strcmp(mimeType, "text/plain") == 0 || strcmp(mimeType, ANDROID_CLIPBOARD_MIME_UTF8) == 0;
 	if ((data_length > 0 && !data) || data_length > ANDROID_CLIPBOARD_MAX_BYTES ||
 	    (isText && data_length == ANDROID_CLIPBOARD_MAX_BYTES))
 		return FALSE;

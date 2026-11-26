@@ -1592,7 +1592,8 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1clipboard_1data(
 		return JNI_FALSE;
 	}
 
-	const jboolean ret = android_push_clipboard_event(inst, data, dataLength, "text/plain");
+	const jboolean ret =
+	    android_push_clipboard_event(inst, data, dataLength, ANDROID_CLIPBOARD_MIME_UTF8);
 	if (ret == JNI_TRUE)
 		WLog_DBG(TAG, "clipboard event queued (%" PRIuz " bytes)", dataLength);
 	free(data);

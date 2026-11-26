@@ -25,6 +25,9 @@
 
 #include "android_freerdp.h"
 
+/* WinPR's bare text/plain uses ASCII escapes on Android. JNI exchanges standard UTF-8. */
+#define ANDROID_CLIPBOARD_MIME_UTF8 "text/plain;charset=utf-8"
+
 FREERDP_LOCAL UINT android_cliprdr_send_client_format_list(CliprdrClientContext* cliprdr);
 
 FREERDP_LOCAL BOOL android_cliprdr_init(androidContext* afc, CliprdrClientContext* cliprdr);

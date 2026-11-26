@@ -543,8 +543,8 @@ android_cliprdr_server_format_data_response(CliprdrClientContext* cliprdr,
 	}
 
 	JNIEnv* env = nullptr;
-	const UINT32 plainFormatId = ClipboardRegisterFormat(afc->clipboard, "text/plain");
-	char* data = (char*)ClipboardGetData(afc->clipboard, plainFormatId, &size);
+	const UINT32 utf8FormatId = ClipboardRegisterFormat(afc->clipboard, ANDROID_CLIPBOARD_MIME_UTF8);
+	char* data = (char*)ClipboardGetData(afc->clipboard, utf8FormatId, &size);
 	if (data)
 	{
 		const jboolean attached = jni_attach_thread(&env);

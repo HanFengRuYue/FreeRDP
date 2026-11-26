@@ -219,14 +219,23 @@ static BOOL test_text_conversion(void)
 	{
 		UINT32 srcFormat;
 		UINT32 dstFormat;
-		const char* src;
+		const void* src;
 		size_t srcLen;
-		const char* expect;
+		const void* expect;
 		size_t expectLen;
 	} test_case_t;
 
+	const UINT32 utf8Id = ClipboardRegisterFormat(clipboard, "text/plain;charset=utf-8");
+	const char androidText[] = "中文😀\n\\u4E2D";
+	/* CF_UNICODETEXT is UTF-16LE, including the surrogate pair, CRLF and final wide NUL. */
+	const BYTE windowsText[] = { 0x2d, 0x4e, 0x87, 0x65, 0x3d, 0xd8, 0x00, 0xde, '\r', 0, '\n', 0,
+	                             '\\', 0, 'u', 0, '4', 0, 'E', 0, '2', 0, 'D', 0, 0, 0 };
+
 	/* text/plain is UTF-8 on Windows, and ASCII with \u escapes for other characters elsewhere */
 	const test_case_t tests[] = {
+		{ utf8Id, CF_UNICODETEXT, androidText, sizeof(androidText), windowsText, sizeof(windowsText) },
+		{ CF_UNICODETEXT, utf8Id, windowsText, sizeof(windowsText), androidText, sizeof(androidText) },
+		{ CF_UNICODETEXT, utf8Id, "\0\0", 2, "", 1 },
 #if defined(_WIN32)
 		{ ClipboardRegisterFormat(clipboard, "text/plain"),
 		  ClipboardRegisterFormat(clipboard, "text/plain;charset=utf-8"), "a\nb\ncሴ՞", 10,
@@ -282,7 +291,6 @@ static BOOL test_text_conversion(void)
 	{
 		const test_case_t* cur = &tests[x];
 
-		/* local text/plain is set without a terminator */
 		if (!test_ClipboardSetData(clipboard, cur->srcFormat, cur->src, cur->srcLen))
 			goto fail;
 
